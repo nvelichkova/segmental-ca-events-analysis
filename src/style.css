@@ -520,3 +520,20 @@ table.metrics tr:hover td { background: var(--surface-2); }
 .pdfprev.open .pdfprev-toggle::before { content: "▾ "; }
 .pdfprev-body { height: 0; overflow: hidden; }
 .pdfprev.open .pdfprev-body { height: auto; overflow: visible; margin-top: 8px; }
+
+/* Documentation: the plain-language note above each code block, and the class table. */
+.docs-body p.fn-lead {
+  margin: 18px 0 4px; padding: 6px 10px;
+  border-left: 3px solid var(--border); background: var(--surface-2);
+  border-radius: 0 6px 6px 0;
+}
+.docs-body p.fn-lead code { font-weight: 600; color: var(--text-primary); }
+.docs-body table.class-table { width: 100%; font-size: 12.5px; }
+.docs-body table.class-table td { vertical-align: top; }
+.docs-body table.class-table td:first-child { white-space: nowrap; color: var(--text-primary); font-weight: 600; }
+.docs-body table.class-table td:last-child { white-space: nowrap; }
+.docs-body table.class-table tr.not-event td { color: var(--text-muted); font-style: italic; font-weight: 400; }
+.docs-body .swatch {
+  display: inline-block; width: 11px; height: 11px; border-radius: 2px;
+  margin-right: 7px; vertical-align: -1px;
+}

@@ -7,6 +7,7 @@
     <a href="#d-measure" class="sub">Measuring a peak</a>
     <a href="#d-network" class="sub">Linking into events</a>
     <a href="#d-classify" class="sub">Classification</a>
+    <a href="#d-classes" class="sub">Component classes</a>
     <a href="#d-asym" class="sub">Bilateral asymmetry</a>
     <a href="#d-stats" class="sub">Statistics</a>
     <div class="navhead">Reference</div>
@@ -26,55 +27,258 @@
       the connected components of a bilateral network — the pair that
       reproduces the laboratory's Python, peak for peak and component for
       component.</p>
+    <p>In order: each trace is read and converted to ΔF/F₀, smoothed and
+      flattened; peaks are found on it and measured; peaks in neighbouring
+      segments and on the two sides are linked when they are close in time;
+      each linked group is one event, and it is named by where it went and
+      which way. Above each code block a short note says, in plain terms, what
+      that function does and where its result goes.</p>
 
     <h2 id="d-import">Reading a recording</h2>
     <p>One column per ROI, named <code>Mean(&lt;segment&gt;&lt;side&gt;)</code>
       — <code>Mean(a3l)</code> is segment A3, left. Columns in any order;
       segments are sorted anterior to posterior on import. Time comes from the
       frame rate, not from a column.</p>
+    <p class="fn-lead"><code>parseCSV</code> reads the exported table. It
+      finds the <code>Mean(…)</code> columns, works out segment and side from
+      each name, puts the segments in body order, pairs each left trace with its
+      right partner, and builds the time axis from the frame rate. If ΔF/F₀ is
+      switched on, each trace is converted on the way in.</p>
     <div class="code-doc" data-sym="parseCSV"></div>
     <p>Fluorescence is converted to ΔF/F₀ against a rolling baseline, with F₀
       the 10th percentile of the window. A window longer than the recording
       makes that the whole trace, which is what keeps amplitudes comparable
       between segments.</p>
+    <p class="fn-lead"><code>rollingDFF</code> works out, for every frame, a
+      resting level F₀ from a window centred on that frame (a low percentile,
+      so the bursts themselves barely raise it), and returns (F − F₀) / F₀.
+      Because F₀ moves with the window, slow bleaching is divided out.</p>
     <div class="code-doc" data-sym="rollingDFF"></div>
 
     <h2 id="d-detect">Finding peaks</h2>
     <p>Smoothing first, then drift removal, then detection. The Gaussian width
       is a thousandth of the recording length, which is the laboratory's own
       convention and means the entered value is not in frames.</p>
+    <p class="fn-lead"><code>smoothingSamples</code> turns the smoothing
+      setting into a width in samples. With <i>relative</i> the width scales
+      with the recording length; with <i>frames</i> or <i>seconds</i> it is a
+      fixed width, which is what to use when recordings of different lengths are
+      pooled.</p>
     <div class="code-doc" data-sym="smoothingSamples"></div>
+    <p class="fn-lead"><code>gaussianFilter1d</code> smooths the trace with
+      a Gaussian of that width. It gives the same values as scipy's function of
+      the same name, edges included, so the peaks it leaves are the Python's
+      peaks.</p>
     <div class="code-doc" data-sym="gaussianFilter1d"></div>
+    <p class="fn-lead"><code>removeDrift</code> subtracts the baseline found
+      by <code>alsBaseline</code>, leaving the events standing on a flat line at
+      zero.</p>
     <div class="code-doc" data-sym="removeDrift"></div>
+    <p class="fn-lead"><code>alsBaseline</code> fits a smooth curve along
+      the bottom of the trace. Points above the curve (the events) are given
+      almost no weight, so the curve follows the slow drift and passes
+      underneath the transients rather than through them.</p>
     <div class="code-doc" data-sym="alsBaseline"></div>
     <p>The prominence threshold is a multiple of each trace's own noise, so a
       quiet thoracic trace is not held to the threshold of an active abdominal
       one. Sensitivity 10 gives half a standard deviation; sensitivity 6 gives
       0.30 of one.</p>
+    <p class="fn-lead"><code>madSigma</code> estimates a trace's noise from
+      the median absolute deviation. Unlike the standard deviation, it is
+      hardly moved by the events, so a busy trace does not raise its own
+      threshold. It is used only when the noise estimate is set to MAD.</p>
     <div class="code-doc" data-sym="madSigma"></div>
+    <p class="fn-lead"><code>prominenceForSensitivity</code> converts the
+      sensitivity setting into the prominence a peak must reach on this trace:
+      the trace's noise (SD or MAD) × sensitivity / 20.</p>
     <div class="code-doc" data-sym="prominenceForSensitivity"></div>
+    <p class="fn-lead"><code>findPeaks</code> lists every local maximum and
+      keeps the ones whose prominence reaches the threshold. Prominence is how
+      far a peak stands above the higher of the two troughs that separate it
+      from taller neighbours. It gives the same peaks as scipy's
+      <code>find_peaks</code>.</p>
     <div class="code-doc" data-sym="findPeaks"></div>
+    <p class="fn-lead"><code>prominenceBursts</code> is the per-trace
+      detector the page runs. It chains the steps above (smooth, remove
+      drift, set the threshold, find peaks) and then gives each peak its
+      boundaries and metrics. It also returns the trace it measured, which is
+      what the Peak metrics inspector draws.</p>
     <div class="code-doc" data-sym="prominenceBursts"></div>
 
     <h2 id="d-measure">Measuring a peak</h2>
     <p>Amplitude, rise, decay, duration and the two rates, with the 30 per
       cent crossings that bound them and the truncation flag for a peak whose
       signal never came back down.</p>
+    <p class="fn-lead"><code>peakBoundaries</code> gives each peak a start
+      and end so that an event can be drawn with its real width in the lanes
+      and exported with a duration. Nothing downstream uses them for detection
+      or linking.</p>
     <div class="code-doc" data-sym="peakBoundaries"></div>
+    <p class="fn-lead"><code>peakMetrics</code> produces the numbers in the
+      Peak metrics tab: amplitude above the baseline, where the signal crosses
+      30% of that amplitude on the way up and on the way down, and the rise
+      time, decay time, duration and rates between them. A peak whose signal
+      does not fall back to 30% before the next one starts is flagged
+      <i>truncated</i>. It keeps its amplitude but is left out of duration,
+      decay and fall rate.</p>
     <div class="code-doc" data-sym="peakMetrics"></div>
 
     <h2 id="d-network">Linking into events</h2>
     <p>A graph on peak time: adjacent segments of one side joined by
       propagation edges, the two sides of one segment by symmetry edges. An
       event is a connected component, so it spans both sides.</p>
+    <p class="fn-lead"><code>buildActivityNetwork</code> makes one node per
+      peak and joins nodes in three ways:</p>
+    <ul>
+      <li><b>Propagation link</b>: same side, neighbouring segments, the
+        second peak later by no more than <code>propTol</code> (2 s by
+        default).</li>
+      <li><b>Concurrent link</b>: as above, but the two peaks occur in the
+        same frame.</li>
+      <li><b>Symmetry link</b>: same segment, left and right, within
+        <code>symTol</code> (0.2 s by default).</li>
+    </ul>
+    <p>Each peak takes at most one link towards the head and one towards the
+      tail, nearest in time first, and duplicate peaks are then tidied away.
+      Every group of nodes joined by any chain of links is one
+      <i>component</i>, and each component is one event.</p>
     <div class="code-doc" data-sym="buildActivityNetwork"></div>
 
     <h2 id="d-classify">Classification</h2>
     <p>Direction, extent and duration decide the class. A component confined
       to one segment is counted separately rather than classified, since it
       supports no claim about direction or extent.</p>
+    <p>Each component is described by four measurements, and the class
+      follows from them:</p>
+    <ul>
+      <li><b>Direction</b>: count its propagation links. A link from a more
+        posterior segment to a more anterior one counts as forward; a link the
+        other way counts as backward. More forward links means the direction is
+        <i>forward</i>, more backward links means <i>backward</i>, and a tie
+        (including no propagation links at all) means <i>concurrent</i>.</li>
+      <li><b>Extent</b>: its most anterior and most posterior segments. A
+        <i>forward pattern</i> runs from A5–A8 at the back to A1 or a thoracic
+        segment at the front. A <i>backward pattern</i> runs from T1–A1 at the
+        front to A6–A8 at the back. A component that matches neither pattern is
+        <i>posterior</i> if it lies entirely in A4 or behind it, and
+        <i>anterior</i> if it lies entirely in A4 or in front of it.</li>
+      <li><b>Propagation outnumbers concurrence</b>: more propagation links
+        than concurrent links.</li>
+      <li><b>Duration</b>: last peak minus first peak, longer than
+        <code>burstDuration</code> (1 s by default).</li>
+    </ul>
+    <p>To count as a wave, a component must travel in one direction, have
+      more propagation links than concurrent ones, and last longer than the
+      burst duration. A component that reaches whole-animal extent but fails
+      any of these is a <i>full burst</i>. A partial-extent component that fails
+      any of them is an <i>anterior</i> or <i>posterior burst</i>.</p>
+
+    <h3 id="d-classes">Component classes</h3>
+    <p>The page offers two class schemes (the class selector on the Events
+      tab). Both label the same components. The 10-class scheme keeps every
+      label below. The 5-class scheme merges them, as shown in the last
+      column.</p>
+    <table class="class-table">
+      <thead>
+        <tr><th>Class</th><th>What it is</th><th>How it is decided</th><th>5-class scheme</th></tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><span class="swatch" style="background:var(--evc-fwd-full)"></span>Forward propagation</td>
+          <td>A forward wave along the whole animal: posterior to anterior, as in forward crawling.</td>
+          <td>Forward pattern (back end A5–A8, front end A1 or thorax); direction forward; propagation &gt; concurrent; duration &gt; burstDuration.</td>
+          <td>forward</td>
+        </tr>
+        <tr>
+          <td><span class="swatch" style="background:var(--evc-fwd-post)"></span>Posterior propagation (forward)</td>
+          <td>A forward wave confined to the posterior half.</td>
+          <td>No whole-animal pattern; every segment at A4 or posterior; direction forward; propagation &gt; concurrent; duration &gt; burstDuration.</td>
+          <td>forward</td>
+        </tr>
+        <tr>
+          <td><span class="swatch" style="background:var(--evc-fwd-ant)"></span>Anterior propagation (forward)</td>
+          <td>A forward wave confined to the anterior half.</td>
+          <td>No whole-animal pattern; every segment at A4 or anterior; direction forward; propagation &gt; concurrent; duration &gt; burstDuration.</td>
+          <td>forward</td>
+        </tr>
+        <tr>
+          <td><span class="swatch" style="background:var(--evc-bwd-full)"></span>Backward propagation</td>
+          <td>A backward wave along the whole animal, anterior to posterior.</td>
+          <td>Backward pattern (front end T1–A1, back end A6–A8); direction backward; propagation &gt; concurrent; duration &gt; burstDuration.</td>
+          <td>backward</td>
+        </tr>
+        <tr>
+          <td><span class="swatch" style="background:var(--evc-bwd-post)"></span>Posterior propagation (backward)</td>
+          <td>A backward wave confined to the posterior half.</td>
+          <td>As posterior forward, with direction backward.</td>
+          <td>backward</td>
+        </tr>
+        <tr>
+          <td><span class="swatch" style="background:var(--evc-bwd-ant)"></span>Anterior propagation (backward)</td>
+          <td>A backward wave confined to the anterior half.</td>
+          <td>As anterior forward, with direction backward.</td>
+          <td>backward</td>
+        </tr>
+        <tr>
+          <td><span class="swatch" style="background:var(--evc-syn-full)"></span>Full burst</td>
+          <td>Whole-animal extent without a clean propagating wave.</td>
+          <td>Matches a whole-animal pattern, but fails a wave test: direction concurrent, or contrary to the pattern, or propagation ≤ concurrent, or duration ≤ burstDuration.</td>
+          <td>posterior burst</td>
+        </tr>
+        <tr>
+          <td><span class="swatch" style="background:var(--evc-syn-post)"></span>Posterior burst</td>
+          <td>Activity in the posterior half that does not travel.</td>
+          <td>Every segment at A4 or posterior, and fails any of the wave tests.</td>
+          <td>posterior burst</td>
+        </tr>
+        <tr>
+          <td><span class="swatch" style="background:var(--evc-syn-ant)"></span>Anterior burst</td>
+          <td>Activity in the anterior half that does not travel.</td>
+          <td>Every segment at A4 or anterior, and fails any of the wave tests.</td>
+          <td>anterior burst</td>
+        </tr>
+        <tr>
+          <td><span class="swatch" style="background:var(--evc-none)"></span>Unclassified</td>
+          <td>A multi-segment event that fits no class above.</td>
+          <td>Spans A4 (has segments both in front of and behind it) without matching either whole-animal pattern.</td>
+          <td>anterior burst</td>
+        </tr>
+        <tr class="not-event">
+          <td>Single segment (one side)</td>
+          <td>An isolated peak, linked to nothing.</td>
+          <td>Component of one node.</td>
+          <td>not an event</td>
+        </tr>
+        <tr class="not-event">
+          <td>Single segment (both sides)</td>
+          <td>Left and right of one segment firing together, with no neighbour.</td>
+          <td>More than one node, but all in one segment.</td>
+          <td>not an event</td>
+        </tr>
+      </tbody>
+    </table>
+    <p>The tests are applied in this order: whole-animal pattern first, then
+      posterior, then anterior, then unclassified. A component that matches a
+      whole-animal pattern is never judged regionally. The last two rows are
+      not events. They are reported as counts in the network panel and are left
+      out of the composition, the rates and the asymmetry figures, because one
+      segment says nothing about direction or extent.</p>
+    <p><b>Asymmetry</b> also appears in the class lists. It is not a component
+      class: an event of any class above can also be left–right asymmetric
+      (see the next section). It is excluded from the composition by default
+      for that reason.</p>
+    <p class="fn-lead"><code>classifyComponents</code> applies the rules in
+      the table to every component of the network and records, for each, its
+      class, start and end segment, direction, duration and link counts.</p>
     <div class="code-doc" data-sym="classifyComponents"></div>
+    <p class="fn-lead"><code>countsByType</code> counts the events of each
+      class and turns them into percentages of the classes currently shown, so
+      excluding a class renormalises the rest.</p>
     <div class="code-doc" data-sym="countsByType"></div>
+    <p class="fn-lead"><code>transitionMatrixPooled</code> counts how often
+      an event of each class is followed by an event of each class. Counts are
+      summed recording by recording, so the last event of one file is never
+      paired with the first event of the next.</p>
     <div class="code-doc" data-sym="transitionMatrixPooled"></div>
 
     <h2 id="d-asym">Bilateral asymmetry</h2>
@@ -83,8 +287,20 @@
       amplitude difference, and a difference in how far the two sides reached.
       One event may meet several, so the figures normalise to criteria met
       rather than to events.</p>
+    <p class="fn-lead"><code>componentAsymmetry</code> compares the left
+      and right peaks of one event, segment by segment. It reports which
+      criteria are met (<i>unilateral</i>, <i>lag</i>, <i>amplitude</i>,
+      <i>extent</i>, and <i>weak</i> when weak-peak rescue is on) and which
+      side leads.</p>
     <div class="code-doc" data-sym="componentAsymmetry"></div>
+    <p class="fn-lead"><code>asymSegFilter</code> limits the asymmetry tests
+      to segments up to a chosen posterior limit. Segments beyond the limit are
+      left out entirely; they are not counted as missing.</p>
     <div class="code-doc" data-sym="asymSegFilter"></div>
+    <p class="fn-lead"><code>asymmetryChance</code> estimates how many
+      events of each class would be asymmetric by chance. It shifts the
+      asymmetry times by a random offset, re-tags the events, and repeats. This
+      gives a baseline against which the observed rate can be read.</p>
     <div class="code-doc" data-sym="asymmetryChance"></div>
 
     <h2 id="d-stats">Statistics</h2>
@@ -92,15 +308,31 @@
       not independent, so the tests that are reported compare per-recording
       medians. With eight paired recordings no exact two-sided p can fall
       below 2/2⁸ = 0.008.</p>
+    <p class="fn-lead"><code>pmWilcoxon</code> is the paired test between
+      two classes or sides: each recording contributes one median to each
+      group. The p-value is exact up to 15 recordings.</p>
     <div class="code-doc" data-sym="pmWilcoxon"></div>
+    <p class="fn-lead"><code>pmSpearman</code> is a rank correlation, used
+      to ask whether a metric rises or falls steadily along the body, segment by
+      segment.</p>
     <div class="code-doc" data-sym="pmSpearman"></div>
+    <p class="fn-lead"><code>pmMannWhitney</code> is an unpaired test on
+      all peaks pooled. It is shown for reference only: peaks from one animal
+      are not independent, so the per-recording test is the one to report.</p>
     <div class="code-doc" data-sym="pmMannWhitney"></div>
+    <p class="fn-lead"><code>bleachFraction</code> measures how far the
+      baseline fell over the recording: the low level of the last tenth compared
+      with the first tenth, as a fraction of the start.</p>
     <div class="code-doc" data-sym="bleachFraction"></div>
 
     <h2 id="d-methods">Methods section</h2>
     <p>The last sheet of the Report PDF is a methods section written from
       whatever settings are live, including the ones that depart from the
       Python. This is the code that writes it.</p>
+    <p class="fn-lead"><code>buildMethodsBlocks</code> writes the methods
+      text from the settings in use, so it states the values that actually
+      ran and names any setting that departs from the laboratory's
+      Python.</p>
     <div class="code-doc" data-sym="buildMethodsBlocks"></div>
 
     <h2 id="d-parity">Parity with the Python</h2>
