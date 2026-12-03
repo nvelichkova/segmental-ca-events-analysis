@@ -508,3 +508,15 @@ table.metrics tr:hover td { background: var(--surface-2); }
   padding: 0 3px; color: var(--text-muted); border-radius: 50%;
 }
 .lesion-x:hover { color: var(--series-8); background: var(--surface-0); }
+
+/* Canvas copies of tables for the PDF exports: collapsed, but still full
+   width, because the exports draw them at their on-screen width. */
+.pdfprev { margin: 26px 0 6px; }
+.pdfprev-toggle {
+  background: none; border: 0; padding: 0; cursor: pointer;
+  font: inherit; font-size: 13px; color: var(--text-secondary);
+}
+.pdfprev-toggle::before { content: "▸ "; }
+.pdfprev.open .pdfprev-toggle::before { content: "▾ "; }
+.pdfprev-body { height: 0; overflow: hidden; }
+.pdfprev.open .pdfprev-body { height: auto; overflow: visible; margin-top: 8px; }

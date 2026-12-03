@@ -2324,6 +2324,25 @@ const EVW = timeWindow((p) => {
   renderEvents();
 });
 
+/*
+ * The canvas copies of the tables that the PDF exports carry, kept on the
+ * page but collapsed.
+ *
+ * Collapsed to zero height rather than hidden with display:none or a closed
+ * <details>: either of those gives the canvas a width of 0, and the exports
+ * draw a table at the width of its canvas on screen — so a hidden copy would
+ * come out at a fallback width, with different line breaks and type size from
+ * what was exported before. Zero height keeps the full width and changes
+ * nothing in the PDF.
+ */
+const pdfPrevOpen = new Set();
+function pdfPreview(key, title, inner) {
+  const open = pdfPrevOpen.has(key);
+  return `<div class="pdfprev${open ? ' open' : ''}" data-key="${key}">
+    <button type="button" class="pdfprev-toggle" aria-expanded="${open}">${title}</button>
+    <div class="pdfprev-body">${inner}</div></div>`;
+}
+
 function renderEvents() {
   const a = evResult;
   if (!a) return;
@@ -2858,10 +2877,10 @@ function renderEvents() {
           </select></label>
         </div>
         <div class="plotwrap"><canvas class="plot" id="cv-ev-tr"></canvas></div>
-    <h3 style="margin:26px 0 6px;font-size:14px">Tables, as the report carries them</h3>
+    ${pdfPreview('ev-tables', 'Tables, as the report PDF carries them', `
     <div class="plotwrap"><canvas class="plot" id="cv-ev-tables-rec"></canvas></div>
     <div class="plotwrap" style="margin-top:12px">
-      <canvas class="plot" id="cv-ev-tables-all"></canvas></div>
+      <canvas class="plot" id="cv-ev-tables-all"></canvas></div>`)}
     <h3 style="margin:26px 0 6px;font-size:14px">Methods, from these settings</h3>
     <div class="hint" style="margin-bottom:8px">Written from the parameters
       currently in use and redrawn whenever they change. It is the last section
@@ -3491,6 +3510,15 @@ export function init() {
     if (el) requestAnimationFrame(() => el.scrollIntoView({ block: 'start' }));
   });
 
+  // One delegated listener: the collapsed sections are rebuilt on every render.
+  document.addEventListener('click', (e) => {
+    const b = e.target.closest && e.target.closest('.pdfprev-toggle');
+    if (!b) return;
+    const w = b.parentElement;
+    const open = w.classList.toggle('open');
+    b.setAttribute('aria-expanded', String(open));
+    if (open) pdfPrevOpen.add(w.dataset.key); else pdfPrevOpen.delete(w.dataset.key);
+  });
   if ($('ev-params')) $('ev-params').addEventListener('click', exportParams);
   if ($('ev-params-in')) {
     $('ev-params-in').addEventListener('click', importParams);
@@ -4782,8 +4810,6 @@ question is how a property varies along the animal.">sheet
     </details>
 
     <div class="plotwrap"><canvas class="plot" id="cv-pm"></canvas></div>
-    <div class="plotwrap" style="margin-top:14px">
-      <canvas class="plot" id="cv-pm-tables"></canvas></div>
 
     ${pmState.view === 'segment' ? pmSegmentTable(peaks, segs) : `
     <table class="metrics" style="margin-top:18px">
@@ -4820,7 +4846,9 @@ question is how a property varies along the animal.">sheet
       <i>n</i> pairs the smallest two-sided p attainable is 2/2<sup><i>n</i></sup>,
       so eight recordings cannot go below 0.008 however cleanly they
       separate.</div>`}
-  </div>`;
+  </div>
+  ${pdfPreview('pm-tables', 'Tables, as the PDF carries them', `
+    <div class="plotwrap"><canvas class="plot" id="cv-pm-tables"></canvas></div>`)}`;
 
   if (pmState.view === 'segment') pmDrawSegments(peaks, segs);
   else pmDrawFigure(peaks);
