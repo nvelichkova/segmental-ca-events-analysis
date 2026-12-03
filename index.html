@@ -4494,6 +4494,9 @@ function drawTracesWithEvents(cv, {
     ctx.fillText(unit, 0, 0);
     ctx.restore();
   }
+  // The x mapping, so the caller can turn a mouse position back into a time
+  // for zooming and panning without re-deriving the layout.
+  return { padL, plotW, t0, t1, yTop, yBot };
 }
 
 /**
@@ -8473,6 +8476,12 @@ back. Out-of-range or reversed values are corrected rather than refused.">from
           style="width:72px"></label>
       <label>to <input type="number" id="ev-to" step="1" min="0" placeholder="s"
         style="width:72px"></label>
+      <button class="icon-btn" id="ev-zoom-in" title="Zoom in on the middle of the
+view. On the figure: Ctrl + wheel zooms at the cursor, drag selects a time
+range, Shift + drag or Shift + wheel pans, double-click shows everything.">+</button>
+      <button class="icon-btn" id="ev-zoom-out" title="Zoom out.">&minus;</button>
+      <button class="icon-btn" id="ev-pan-l" title="Pan earlier by half a view.">&#9664;</button>
+      <button class="icon-btn" id="ev-pan-r" title="Pan later by half a view.">&#9654;</button>
       <button class="icon-btn" id="ev-win-all" title="Show the whole recording
 again.">whole</button>
       <label title="How each trace row is scaled vertically.
@@ -8662,6 +8671,10 @@ rather than being drawn on top of it; the CSV export carries every one.">
       });
     }
   }
+  $('ev-zoom-in').addEventListener('click', () => evZoomBy(0.5));
+  $('ev-zoom-out').addEventListener('click', () => evZoomBy(2));
+  $('ev-pan-l').addEventListener('click', () => evPanBy(-0.5));
+  $('ev-pan-r').addEventListener('click', () => evPanBy(0.5));
   $('ev-win-all').addEventListener('click', () => {
     evWin = null; evWinStart = 0;
     $('ev-from').value = ''; $('ev-to').value = '';
@@ -9183,6 +9196,150 @@ function asymSegKept(a, name) {
   const last = order.indexOf(inc[inc.length - 1]);
   const i = order.indexOf(String(name).toUpperCase());
   return last < 0 || i < 0 || i <= last;
+}
+
+/*
+ * Zoom and pan on the events figure.
+ *
+ * None of this is a second window mechanism: every gesture ends by writing
+ * evWin, exactly as typing into the from/to boxes does, so the boxes, the
+ * "events in view" note and the figure cannot disagree. `evView` is only the
+ * window as last DRAWN, which is what a relative gesture has to start from.
+ */
+let evView = null;          // { t0, t1, lo0, hi0 } of the figure on screen
+let evZoomPending = null;   // window waiting for the next animation frame
+
+/** Clamp a window into the recording and apply it, one render per frame. */
+function evSetWindow(f, g) {
+  if (!evView) return;
+  const { lo0, hi0 } = evView;
+  const full = hi0 - lo0;
+  let w = Math.min(full, Math.max(g - f, full / 2000, 1e-3));
+  f = Math.max(lo0, Math.min(f, hi0 - w));
+  g = f + w;
+  // Back at the whole recording: release the window rather than pin it, so
+  // the span preset and slider work again.
+  const whole = w >= full - 1e-9;
+  evZoomPending = whole ? 'all' : [f, g];
+  evView = { ...evView, t0: whole ? lo0 : f, t1: whole ? hi0 : g };
+  requestAnimationFrame(() => {
+    const p = evZoomPending;
+    evZoomPending = null;
+    if (!p) return;
+    if (p === 'all') { $('ev-win-all').click(); return; }
+    evWin = { from: p[0], to: p[1] };
+    $('ev-from').value = p[0].toFixed(1); $('ev-to').value = p[1].toFixed(1);
+    renderEvents();
+  });
+}
+
+/** Scale the view width by `k` around time `c` (the middle by default). */
+function evZoomBy(k, c = null) {
+  if (!evView) return;
+  const { t0, t1 } = evView;
+  if (c === null) c = (t0 + t1) / 2;
+  evSetWindow(c - (c - t0) * k, c + (t1 - c) * k);
+}
+
+/** Shift the view by `frac` of its own width. */
+function evPanBy(frac) {
+  if (!evView) return;
+  const { t0, t1 } = evView, d = (t1 - t0) * frac;
+  evSetWindow(t0 + d, t1 + d);
+}
+
+/**
+ * Mouse gestures on the figure. The canvas is rebuilt on every render, so
+ * these are attached afresh each time and need no removal.
+ *
+ *   Ctrl/Cmd + wheel (or trackpad pinch)  zoom at the cursor
+ *   Shift + wheel, or horizontal scroll   pan
+ *   drag                                  zoom to the selected time range
+ *   Shift + drag                          pan
+ *   double-click                          whole recording
+ *
+ * A plain wheel is left to scroll the page: the figure is taller than most
+ * screens, and capturing the wheel would trap the reader inside it.
+ */
+function attachEvZoom(cv, geo, lo0, hi0) {
+  const { padL, plotW, yTop, yBot } = geo;
+  evView = { t0: geo.t0, t1: geo.t1, lo0, hi0 };
+  const local = (e) => {
+    const r = cv.getBoundingClientRect();
+    return { x: e.clientX - r.left, y: e.clientY - r.top };
+  };
+  const inPlot = (p) => p.x >= padL && p.x <= padL + plotW && p.y >= yTop && p.y <= yBot;
+  const timeAt = (x) => evView.t0 + ((x - padL) / plotW) * (evView.t1 - evView.t0);
+
+  cv.addEventListener('mousemove', (e) => {
+    cv.style.cursor = inPlot(local(e)) ? (e.shiftKey ? 'grab' : 'crosshair') : '';
+  });
+  cv.addEventListener('wheel', (e) => {
+    const p = local(e);
+    if (!inPlot(p)) return;
+    if (e.ctrlKey || e.metaKey) {
+      e.preventDefault();
+      evZoomBy(Math.exp(Math.max(-1, Math.min(1, e.deltaY * 0.002))), timeAt(p.x));
+    } else if (e.shiftKey || Math.abs(e.deltaX) > Math.abs(e.deltaY)) {
+      e.preventDefault();
+      const d = e.deltaX || e.deltaY;
+      evPanBy(Math.max(-0.5, Math.min(0.5, d * 0.001)));
+    }
+  }, { passive: false });
+  cv.addEventListener('dblclick', (e) => {
+    if (inPlot(local(e))) $('ev-win-all').click();
+  });
+  cv.addEventListener('mousedown', (e) => {
+    const p0 = local(e);
+    if (e.button !== 0 || !inPlot(p0)) return;
+    e.preventDefault();
+    const pan = e.shiftKey;
+    const start = { ...evView };
+    // Measured once: a pan re-renders, which replaces this canvas, and a
+    // detached element reports a zero rectangle.
+    const r0 = cv.getBoundingClientRect();
+    const at0 = (ev) => ({ x: ev.clientX - r0.left, y: ev.clientY - r0.top });
+    const sPerPx = (start.t1 - start.t0) / plotW;
+    let box = null;
+    if (!pan) {
+      // The selection is a plain element over the canvas, so dragging it
+      // costs nothing: the figure is redrawn once, on release.
+      box = document.createElement('div');
+      box.style.cssText = `position:absolute;pointer-events:none;
+        top:${cv.offsetTop + yTop}px;height:${yBot - yTop}px;
+        left:${cv.offsetLeft + p0.x}px;width:0;
+        background:var(--series-1);opacity:0.15;
+        border-left:1px solid var(--series-1);border-right:1px solid var(--series-1)`;
+      cv.parentElement.appendChild(box);
+    } else {
+      cv.style.cursor = 'grabbing';
+    }
+    const clampX = (x) => Math.max(padL, Math.min(padL + plotW, x));
+    const move = (ev) => {
+      const p = at0(ev);
+      if (pan) {
+        const d = -(p.x - p0.x) * sPerPx;
+        evSetWindow(start.t0 + d, start.t1 + d);
+      } else {
+        const a = clampX(Math.min(p0.x, p.x)), b = clampX(Math.max(p0.x, p.x));
+        box.style.left = `${cv.offsetLeft + a}px`;
+        box.style.width = `${b - a}px`;
+      }
+    };
+    const up = (ev) => {
+      window.removeEventListener('mousemove', move);
+      window.removeEventListener('mouseup', up);
+      if (pan) return;
+      box.remove();
+      const p = at0(ev);
+      const a = clampX(Math.min(p0.x, p.x)), b = clampX(Math.max(p0.x, p.x));
+      // A click, not a drag: leave the view alone.
+      if (b - a < 5) return;
+      evSetWindow(start.t0 + (a - padL) * sPerPx, start.t0 + (b - padL) * sPerPx);
+    };
+    window.addEventListener('mousemove', move);
+    window.addEventListener('mouseup', up);
+  });
 }
 
 function renderEvents() {
@@ -10187,7 +10344,7 @@ function renderEvents() {
         .map((e) => ({ ...e, type: CHAIN_ASYM_LANE,
           code: evAsymCode ? codeOf(e.asym) : null })));
     }
-    drawTracesWithEvents($('cv-ev'), {
+    const evGeo = drawTracesWithEvents($('cv-ev'), {
       t, M, Mright: MR, segNames: a.segNames, events: laneEvents, perSeg,
       perSegL, perSegR, ranges: a.ranges, yMode: evYScale, peakR: evPeakR,
       network: a.graph || null, edgeW: (evEdges && a.graph) ? evEdgeW : 0,
@@ -10213,6 +10370,7 @@ function renderEvents() {
         ? (a.dff ? (a.dffPercent ? '%' : '\u0394F/F\u2080') : 'a.u.') : 'mV',
       title: `${a.label} — classification above, traces below · ${a.sideLabel}${winNote}`,
     });
+    if (evGeo) attachEvZoom($('cv-ev'), evGeo, lo0, hi0);
   } else {
     drawEventRaster($('cv-ev'), {
       events: evs, t0: 0, t1: a.durMin * 60, types: TYPES,

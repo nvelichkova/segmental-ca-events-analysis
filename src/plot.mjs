@@ -1098,6 +1098,9 @@ export function drawTracesWithEvents(cv, {
     ctx.fillText(unit, 0, 0);
     ctx.restore();
   }
+  // The x mapping, so the caller can turn a mouse position back into a time
+  // for zooming and panning without re-deriving the layout.
+  return { padL, plotW, t0, t1, yTop, yBot };
 }
 
 /**
