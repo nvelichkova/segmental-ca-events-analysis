@@ -13,7 +13,7 @@ import {
   drawComposition, drawBars, drawSplitBars,
   drawStacked100, criterionColours, cssVar,
   setCaptureHook,
-  drawSegmentPanels, drawMethods, drawTables,
+  drawSegmentPanels, drawMethods, drawTables, drawPeakInspector,
 } from './plot.mjs';
 import { canvasToPDF, canvasesToA4PDF, stackCanvases, svgToCanvasURL, rasterSVG,
   recordingsToA4PDF, stackRecordings } from './exportfig.mjs';
@@ -23,7 +23,7 @@ import {
   COMPOSITION_PARAMS, SCHEMES, countsByType, transitionMatrixPooled,
   NON_EXCLUSIVE_TYPES,
   DEFAULT_PARAMS,
-  ASYM_REASONS, ASYM_REASON_HELP, prominenceBursts,
+  ASYM_REASONS, ASYM_REASON_HELP, prominenceBursts, normaliseTrace,
   asymReasonTable,
   COMPOSITION_TYPES,
   COMPOSITION_COLOUR,
@@ -760,14 +760,19 @@ function addDocFigureExports() {
  * quietly carries someone's data is a surprise nobody wants.
  */
 const IMPORT_KEYS = ['fps', 'dff', 'dffwin', 'dffpct'];
+/*
+ * The choices that change the result without being numeric parameters:
+ * smoothing on/off, drift removal, the noise and baseline rules, the sigma
+ * unit, the asymmetry range and measure, and the class scheme. A file that
+ * left these out restored the thresholds but ran them through whatever the
+ * page happened to be set to.
+ */
+const CHOICE_KEYS = ['gauss', 'alsOn', 'noiseEst', 'baselineMode', 'sigmaUnit',
+  'asymsegmax', 'asym-mode', 'scheme'];
 
 function currentSettings() {
   const out = {};
-  for (const k of EV_PARAM_KEYS) {
-    const e = $(`ev-${k}`);
-    if (e) out[k] = e.type === 'checkbox' ? e.checked : e.value;
-  }
-  for (const k of IMPORT_KEYS) {
+  for (const k of [...EV_PARAM_KEYS, ...IMPORT_KEYS, ...CHOICE_KEYS]) {
     const e = $(`ev-${k}`);
     if (e) out[k] = e.type === 'checkbox' ? e.checked : e.value;
   }
@@ -780,15 +785,90 @@ function applySettings(obj) {
   for (const [k, v] of Object.entries(obj)) {
     const e = $(`ev-${k}`);
     if (!e) continue;
-    if (e.type === 'checkbox') e.checked = !!v; else e.value = String(v);
+    if (e.type === 'checkbox') e.checked = !!v;
+    else if (e.tagName === 'SELECT' && ![...e.options].some((o) => o.value === String(v))) {
+      // The asymmetry range lists only the segments of a loaded recording, so
+      // before an import the saved choice has no option to select. Held until
+      // syncAsymSegOpts builds the list, instead of quietly becoming "all".
+      e.dataset.want = String(v);
+    } else e.value = String(v);
     n++;
   }
+  /*
+   * A loaded value is a choice, not a default: without this, the next run
+   * recomputes minRange from the units and the ΔF/F₀ preset re-decides the
+   * checkbox, and the file's values are overwritten before they are used.
+   */
+  if ('minRange' in obj && $('ev-minRange')) $('ev-minRange').dataset.auto = '0';
+  if ('dff' in obj && $('ev-dff')) $('ev-dff').dataset.auto = '0';
+  // These two live in variables as well as in their selects, and the
+  // variables are what the analysis reads.
+  if ($('ev-asym-mode')) evAsymMode = $('ev-asym-mode').value || evAsymMode;
+  if ($('ev-scheme')) evScheme = $('ev-scheme').value || evScheme;
   return n;
 }
 
-function exportParams() {
-  download(`ca_events_params_${stamp()}.json`,
-    new Blob([JSON.stringify(currentSettings(), null, 1)], { type: 'application/json' }));
+/*
+ * Settings files go through a real Save / Open dialog where the browser has
+ * one (Chrome and Edge, including from a file:// page), so they can be kept
+ * beside the recordings they were used on. Both dialogs share an id, which
+ * makes the browser reopen the folder last used for settings rather than
+ * Downloads. Firefox and Safari have no such dialog; there the file downloads
+ * and loading uses the ordinary file chooser, exactly as before.
+ */
+const SETTINGS_PICKER = {
+  id: 'ca-events-settings',
+  startIn: 'documents',
+  types: [{ description: 'Analysis settings', accept: { 'application/json': ['.json'] } }],
+};
+
+async function exportParams() {
+  const name = `ca_events_params_${stamp()}.json`;
+  const blob = new Blob([JSON.stringify(currentSettings(), null, 1)], { type: 'application/json' });
+  if (!window.showSaveFilePicker) { download(name, blob); return; }
+  try {
+    const h = await window.showSaveFilePicker({ ...SETTINGS_PICKER, suggestedName: name });
+    const w = await h.createWritable();
+    await w.write(blob); await w.close();
+    $('status').textContent = `settings saved as ${h.name}`;
+  } catch (err) {
+    if (err && err.name === 'AbortError') return;   // the dialog was cancelled
+    // Anything else (a blocked folder, a policy) still gets the file out.
+    download(name, blob);
+  }
+}
+
+/** Apply a settings file, re-analysing whatever is already loaded. */
+async function loadSettingsFile(f) {
+  let n = 0;
+  try { n = applySettings(JSON.parse(await f.text())); } catch (err) { n = 0; }
+  if (!n) { $('status').textContent = `could not read ${f.name}`; return; }
+  syncDetectorUI();
+  if (evRecs.length) {
+    /*
+     * Re-read the recordings, then classify. Frame rate and ΔF/F₀ are
+     * applied while a file is parsed, so re-running on the matrix already in
+     * memory would use the new thresholds on data prepared under the old
+     * import settings.
+     */
+    reparseRecordings();
+    $('status').textContent = `${f.name} loaded — ${n} settings applied, `
+      + `${evRecs.length} recording${evRecs.length > 1 ? 's' : ''} re-analysed`;
+  } else {
+    $('status').textContent = `${f.name} loaded — ${n} settings, used when `
+      + 'you import recordings';
+  }
+}
+
+async function importParams() {
+  if (!window.showOpenFilePicker) { $('file-params').click(); return; }
+  try {
+    const [h] = await window.showOpenFilePicker(SETTINGS_PICKER);
+    if (h) await loadSettingsFile(await h.getFile());
+  } catch (err) {
+    if (err && err.name === 'AbortError') return;
+    $('file-params').click();
+  }
 }
 
 function encodeState() {
@@ -1563,10 +1643,10 @@ rather than being drawn on top of it; the CSV export carries every one.">
       });
     }
   }
-  $('ev-zoom-in').addEventListener('click', () => evZoomBy(0.5));
-  $('ev-zoom-out').addEventListener('click', () => evZoomBy(2));
-  $('ev-pan-l').addEventListener('click', () => evPanBy(-0.5));
-  $('ev-pan-r').addEventListener('click', () => evPanBy(0.5));
+  $('ev-zoom-in').addEventListener('click', () => EVW.zoom(0.5));
+  $('ev-zoom-out').addEventListener('click', () => EVW.zoom(2));
+  $('ev-pan-l').addEventListener('click', () => EVW.pan(-0.5));
+  $('ev-pan-r').addEventListener('click', () => EVW.pan(0.5));
   $('ev-win-all').addEventListener('click', () => {
     evWin = null; evWinStart = 0;
     $('ev-from').value = ''; $('ev-to').value = '';
@@ -1679,7 +1759,10 @@ function readEvParams() {
   if ($('ev-gsigma')) p.gaussSigma = Number($('ev-gsigma').value);
   p.chainer = evChainer;
   // A name, not a number, so it stays out of the numeric EV_PARAM_KEYS loop.
-  if ($('ev-asymsegmax')) p.asymSegMax = $('ev-asymsegmax').value || '';
+  if ($('ev-asymsegmax')) {
+    const s = $('ev-asymsegmax');
+    p.asymSegMax = s.value || s.dataset.want || '';
+  }
   if ($('ev-alsOn')) p.alsOn = $('ev-alsOn').checked;
   if ($('ev-noiseEst')) p.noiseEst = $('ev-noiseEst').value;
   if ($('ev-baselineMode')) p.baselineMode = $('ev-baselineMode').value;
@@ -2069,7 +2152,8 @@ function runEvents() {
 function syncAsymSegOpts(segNames) {
   const sel = $('ev-asymsegmax');
   if (!sel || !segNames || !segNames.length) return;
-  const want = sel.value;
+  const want = sel.dataset.want || sel.value;
+  delete sel.dataset.want;
   const sig = segNames.join(',');
   if (sel.dataset.sig === sig) return;
   sel.dataset.sig = sig;
@@ -2091,77 +2175,71 @@ function asymSegKept(a, name) {
 }
 
 /*
- * Zoom and pan on the events figure.
+ * Zoom and pan for the time-axis figures.
  *
- * None of this is a second window mechanism: every gesture ends by writing
- * evWin, exactly as typing into the from/to boxes does, so the boxes, the
- * "events in view" note and the figure cannot disagree. `evView` is only the
- * window as last DRAWN, which is what a relative gesture has to start from.
+ * A `timeWindow` holds the view as last DRAWN and turns gestures into a new
+ * window, which it hands to its `apply` callback once per animation frame —
+ * so a burst of wheel events costs one redraw, not thirty. `apply(null)` means
+ * "the whole recording". What a window is stored AS belongs to the figure: the
+ * events figure writes evWin, so its from/to boxes can never disagree with it.
  */
-let evView = null;          // { t0, t1, lo0, hi0 } of the figure on screen
-let evZoomPending = null;   // window waiting for the next animation frame
-
-/** Clamp a window into the recording and apply it, one render per frame. */
-function evSetWindow(f, g) {
-  if (!evView) return;
-  const { lo0, hi0 } = evView;
-  const full = hi0 - lo0;
-  let w = Math.min(full, Math.max(g - f, full / 2000, 1e-3));
-  f = Math.max(lo0, Math.min(f, hi0 - w));
-  g = f + w;
-  // Back at the whole recording: release the window rather than pin it, so
-  // the span preset and slider work again.
-  const whole = w >= full - 1e-9;
-  evZoomPending = whole ? 'all' : [f, g];
-  evView = { ...evView, t0: whole ? lo0 : f, t1: whole ? hi0 : g };
-  requestAnimationFrame(() => {
-    const p = evZoomPending;
-    evZoomPending = null;
-    if (!p) return;
-    if (p === 'all') { $('ev-win-all').click(); return; }
-    evWin = { from: p[0], to: p[1] };
-    $('ev-from').value = p[0].toFixed(1); $('ev-to').value = p[1].toFixed(1);
-    renderEvents();
-  });
-}
-
-/** Scale the view width by `k` around time `c` (the middle by default). */
-function evZoomBy(k, c = null) {
-  if (!evView) return;
-  const { t0, t1 } = evView;
-  if (c === null) c = (t0 + t1) / 2;
-  evSetWindow(c - (c - t0) * k, c + (t1 - c) * k);
-}
-
-/** Shift the view by `frac` of its own width. */
-function evPanBy(frac) {
-  if (!evView) return;
-  const { t0, t1 } = evView, d = (t1 - t0) * frac;
-  evSetWindow(t0 + d, t1 + d);
+function timeWindow(apply) {
+  const w = { t0: 0, t1: 1, lo0: 0, hi0: 1, pending: undefined };
+  /** Record what the figure actually drew, which gestures start from. */
+  w.sync = (t0, t1, lo0, hi0) => Object.assign(w, { t0, t1, lo0, hi0 });
+  w.set = (f, g) => {
+    const full = w.hi0 - w.lo0;
+    if (!(full > 0)) return;
+    const span = Math.min(full, Math.max(g - f, full / 2000, 1e-3));
+    f = Math.max(w.lo0, Math.min(f, w.hi0 - span));
+    // Back at the whole recording: release the window rather than pin it.
+    const whole = span >= full - 1e-9;
+    w.t0 = whole ? w.lo0 : f; w.t1 = whole ? w.hi0 : f + span;
+    const first = w.pending === undefined;
+    w.pending = whole ? null : [w.t0, w.t1];
+    if (first) {
+      requestAnimationFrame(() => {
+        const p = w.pending;
+        w.pending = undefined;
+        apply(p);
+      });
+    }
+  };
+  /** Scale the width by `k` around time `c` (the middle by default). */
+  w.zoom = (k, c = null) => {
+    if (c === null) c = (w.t0 + w.t1) / 2;
+    w.set(c - (c - w.t0) * k, c + (w.t1 - c) * k);
+  };
+  /** Shift by `frac` of the current width. */
+  w.pan = (frac) => { const d = (w.t1 - w.t0) * frac; w.set(w.t0 + d, w.t1 + d); };
+  w.whole = () => w.set(w.lo0, w.hi0);
+  return w;
 }
 
 /**
- * Mouse gestures on the figure. The canvas is rebuilt on every render, so
- * these are attached afresh each time and need no removal.
+ * Mouse gestures on a time-axis canvas. The canvases are rebuilt on every
+ * render, so these are attached afresh each time and need no removal.
  *
  *   Ctrl/Cmd + wheel (or trackpad pinch)  zoom at the cursor
  *   Shift + wheel, or horizontal scroll   pan
  *   drag                                  zoom to the selected time range
  *   Shift + drag                          pan
  *   double-click                          whole recording
+ *   click                                 `onClick(x, y)`, if given
  *
- * A plain wheel is left to scroll the page: the figure is taller than most
- * screens, and capturing the wheel would trap the reader inside it.
+ * A plain wheel is left to scroll the page: these figures are tall, and
+ * capturing the wheel would trap the reader inside them.
  */
-function attachEvZoom(cv, geo, lo0, hi0) {
-  const { padL, plotW, yTop, yBot } = geo;
-  evView = { t0: geo.t0, t1: geo.t1, lo0, hi0 };
+function attachPlotZoom(cv, geo, W, onClick = null) {
+  // Read when an event fires, not now: a canvas redrawn in place passes the
+  // same object with new values instead of attaching a second set of handlers.
   const local = (e) => {
     const r = cv.getBoundingClientRect();
     return { x: e.clientX - r.left, y: e.clientY - r.top };
   };
-  const inPlot = (p) => p.x >= padL && p.x <= padL + plotW && p.y >= yTop && p.y <= yBot;
-  const timeAt = (x) => evView.t0 + ((x - padL) / plotW) * (evView.t1 - evView.t0);
+  const inPlot = (p) => p.x >= geo.padL && p.x <= geo.padL + geo.plotW
+    && p.y >= geo.yTop && p.y <= geo.yBot;
+  const timeAt = (x) => W.t0 + ((x - geo.padL) / geo.plotW) * (W.t1 - W.t0);
 
   cv.addEventListener('mousemove', (e) => {
     cv.style.cursor = inPlot(local(e)) ? (e.shiftKey ? 'grab' : 'crosshair') : '';
@@ -2171,27 +2249,31 @@ function attachEvZoom(cv, geo, lo0, hi0) {
     if (!inPlot(p)) return;
     if (e.ctrlKey || e.metaKey) {
       e.preventDefault();
-      evZoomBy(Math.exp(Math.max(-1, Math.min(1, e.deltaY * 0.002))), timeAt(p.x));
+      W.zoom(Math.exp(Math.max(-1, Math.min(1, e.deltaY * 0.002))), timeAt(p.x));
     } else if (e.shiftKey || Math.abs(e.deltaX) > Math.abs(e.deltaY)) {
       e.preventDefault();
       const d = e.deltaX || e.deltaY;
-      evPanBy(Math.max(-0.5, Math.min(0.5, d * 0.001)));
+      W.pan(Math.max(-0.5, Math.min(0.5, d * 0.001)));
     }
   }, { passive: false });
   cv.addEventListener('dblclick', (e) => {
-    if (inPlot(local(e))) $('ev-win-all').click();
+    if (inPlot(local(e))) W.whole();
   });
   cv.addEventListener('mousedown', (e) => {
     const p0 = local(e);
     if (e.button !== 0 || !inPlot(p0)) return;
     e.preventDefault();
+    const { padL, plotW, yTop, yBot } = geo;
+    // preventDefault stops the browser focusing the canvas, and a focusable
+    // canvas (the inspector's) needs focus for its arrow keys.
+    if (cv.tabIndex >= 0) cv.focus({ preventScroll: true });
     const pan = e.shiftKey;
-    const start = { ...evView };
-    // Measured once: a pan re-renders, which replaces this canvas, and a
+    const start = { t0: W.t0, t1: W.t1 };
+    const sPerPx = (start.t1 - start.t0) / plotW;
+    // Measured once: a pan re-renders, which may replace this canvas, and a
     // detached element reports a zero rectangle.
     const r0 = cv.getBoundingClientRect();
     const at0 = (ev) => ({ x: ev.clientX - r0.left, y: ev.clientY - r0.top });
-    const sPerPx = (start.t1 - start.t0) / plotW;
     let box = null;
     if (!pan) {
       // The selection is a plain element over the canvas, so dragging it
@@ -2211,7 +2293,7 @@ function attachEvZoom(cv, geo, lo0, hi0) {
       const p = at0(ev);
       if (pan) {
         const d = -(p.x - p0.x) * sPerPx;
-        evSetWindow(start.t0 + d, start.t1 + d);
+        W.set(start.t0 + d, start.t1 + d);
       } else {
         const a = clampX(Math.min(p0.x, p.x)), b = clampX(Math.max(p0.x, p.x));
         box.style.left = `${cv.offsetLeft + a}px`;
@@ -2226,13 +2308,21 @@ function attachEvZoom(cv, geo, lo0, hi0) {
       const p = at0(ev);
       const a = clampX(Math.min(p0.x, p.x)), b = clampX(Math.max(p0.x, p.x));
       // A click, not a drag: leave the view alone.
-      if (b - a < 5) return;
-      evSetWindow(start.t0 + (a - padL) * sPerPx, start.t0 + (b - padL) * sPerPx);
+      if (b - a < 5) { if (onClick) onClick(p0.x, p0.y); return; }
+      W.set(start.t0 + (a - padL) * sPerPx, start.t0 + (b - padL) * sPerPx);
     };
     window.addEventListener('mousemove', move);
     window.addEventListener('mouseup', up);
   });
 }
+
+/** The events figure's window, stored as evWin like the from/to boxes. */
+const EVW = timeWindow((p) => {
+  if (p === null) { $('ev-win-all').click(); return; }
+  evWin = { from: p[0], to: p[1] };
+  $('ev-from').value = p[0].toFixed(1); $('ev-to').value = p[1].toFixed(1);
+  renderEvents();
+});
 
 function renderEvents() {
   const a = evResult;
@@ -3262,7 +3352,10 @@ function renderEvents() {
         ? (a.dff ? (a.dffPercent ? '%' : '\u0394F/F\u2080') : 'a.u.') : 'mV',
       title: `${a.label} — classification above, traces below · ${a.sideLabel}${winNote}`,
     });
-    if (evGeo) attachEvZoom($('cv-ev'), evGeo, lo0, hi0);
+    if (evGeo) {
+      EVW.sync(evGeo.t0, evGeo.t1, lo0, hi0);
+      attachPlotZoom($('cv-ev'), evGeo, EVW);
+    }
   } else {
     drawEventRaster($('cv-ev'), {
       events: evs, t0: 0, t1: a.durMin * 60, types: TYPES,
@@ -3370,15 +3463,14 @@ function setTab(id) {
 // ------------------------------------------------------------------ init
 export function init() {
   /*
-   * A settings link is restored BEFORE the Events tab is built, so the
-   * controls are created already holding the shared values. Applying them
-   * afterwards would run the detector once on the defaults and again on the
-   * link's settings, which is slow on eight recordings and briefly shows
-   * numbers that belong to neither.
+   * A settings link is restored AFTER the Events tab is built, because the
+   * controls it writes into are created there — restored before, it found
+   * none of them and applied nothing. Nothing has been imported at page load,
+   * so this cannot trigger a run on the defaults first.
    */
-  const fromLink = location.hash.length > 1 ? decodeState(location.hash.slice(1)) : 0;
-
   eventsHost();
+  const fromLink = location.hash.length > 1 ? decodeState(location.hash.slice(1)) : 0;
+  if (fromLink) syncDetectorUI();
 
   document.querySelectorAll('.tabbar button').forEach((b) => {
     b.addEventListener('click', () => setTab(b.dataset.tab));
@@ -3401,21 +3493,14 @@ export function init() {
 
   if ($('ev-params')) $('ev-params').addEventListener('click', exportParams);
   if ($('ev-params-in')) {
-    $('ev-params-in').addEventListener('click', () => $('file-params').click());
+    $('ev-params-in').addEventListener('click', importParams);
   }
   if ($('file-params')) {
     $('file-params').addEventListener('change', (e) => {
-      const f = e.target.files[0]; if (!f) return;
-      const r = new FileReader();
-      r.onload = () => {
-        let n = 0;
-        try { n = applySettings(JSON.parse(r.result)); } catch (err) { n = 0; }
-        if (!n) { $('status').textContent = `could not read ${f.name}`; return; }
-        syncDetectorUI();
-        $('status').textContent = `${f.name} loaded — ${n} settings, press Apply`;
-        markEvStale();
-      };
-      r.readAsText(f);
+      const f = e.target.files[0];
+      // Cleared so choosing the same file again still fires `change`.
+      e.target.value = '';
+      if (f) loadSettingsFile(f);
     });
   }
   if ($('copy-link')) {
@@ -4132,6 +4217,306 @@ function pmSegmentTable(peaks, segs) {
   ${pmSegmentTests(peaks, segs, metrics, recNames)}`;
 }
 
+// ---------------------------------------------------------- peak inspector
+/*
+ * One trace at a time, close up, with every measurement drawn on it.
+ *
+ * The trace is NOT re-derived here. The inspector calls the detector the
+ * analysis called, on the same row, with the same parameters, and draws the
+ * trace that call measured (`prepared`) and the metrics it returned. A second
+ * copy of the smoothing and drift removal would be free to disagree with the
+ * first, and an inspector that can disagree with what it inspects is worse
+ * than none.
+ */
+const pmi = {
+  rec: null,        // index into evRecs
+  seg: null,        // lower-case segment name
+  side: 'L',        // 'L' | 'R' | 'both'
+  sel: null,        // { ti, k }: trace index and peak index
+  win: null,        // [t0, t1] or null for the whole recording
+  cache: new Map(), forResult: null,
+};
+const PMI_STEP_SPAN = 30;   // seconds shown when stepping from the whole view
+
+const PMIW = timeWindow((p) => { pmi.win = p; pmiDraw(); });
+
+/** The recordings that can be inspected, each with the peaks it was classified into. */
+function pmiRecs() {
+  const a = evResult;
+  if (!a) return [];
+  const list = a.all
+    // a.all is built from evRecs in order, so the index is the same in both.
+    ? a.all.map((r, i) => ({ i, name: r.name, tags: r.peakTags, src: evRecs[i] }))
+    : [{ i: evRecIdx, name: a.label, tags: a.peakTags, src: evRecs[evRecIdx] }];
+  return list.filter((r) => r.tags && r.src && !r.src.error);
+}
+
+/** The recording as the analysis read it: the selected cell, current import settings. */
+function pmiInput(src) {
+  if (src.cells && src.cells.length > 1 && src.text) {
+    try {
+      return parseCSV(src.text, { ...evImportOpts(), preferCell: $('ev-cell').value });
+    } catch (e) { /* fall back to the stored parse, as runEvents does */ }
+  }
+  return src;
+}
+
+/** The selected trace(s), each with the trace it was measured on and its peaks. */
+function pmiTraces() {
+  const a = evResult;
+  if (pmi.forResult !== a) { pmi.cache = new Map(); pmi.forResult = a; }
+  const rec = pmiRecs().find((r) => r.i === pmi.rec);
+  if (!rec) return null;
+  const key = `${rec.i}|${pmi.seg}|${pmi.side}`;
+  if (pmi.cache.has(key)) return pmi.cache.get(key);
+  const inp = pmiInput(rec.src);
+  const si = inp.segNames.findIndex((s) => String(s).toLowerCase() === pmi.seg);
+  if (si < 0) return null;
+  const p = { ...DEFAULT_PARAMS, ...(a.params || {}) };
+  // Class by the node the peak became: same segment, side and frame.
+  const clsOf = new Map(rec.tags.map((g) =>
+    [`${String(g.seg).toLowerCase()}|${g.side}|${g.frame}`, g.cls]));
+  const traces = [];
+  for (const sd of (pmi.side === 'both' ? ['L', 'R'] : [pmi.side])) {
+    const x = sd === 'L' ? inp.M[si] : (inp.Mright && inp.Mright[si]);
+    if (!x) continue;
+    const bs = prominenceBursts(x, inp.t, p);
+    // The analysis skips a row whose range is under minRange; so does this.
+    const silent = normaliseTrace(x).range < p.minRange;
+    const peaks = silent ? [] : bs.filter((b) => b.metrics).map((b) => ({
+      m: b.metrics,
+      cls: clsOf.get(`${pmi.seg}|${sd.toLowerCase()}|${b.peakIndex}`) || 'singleton',
+    }));
+    traces.push({
+      side: sd, label: sd === 'L' ? 'left' : 'right',
+      colVar: sd === 'L' ? '--trace-l' : '--trace-r',
+      raw: x, y: bs.prepared || null, peaks, silent,
+    });
+  }
+  const order = [];
+  traces.forEach((tr, ti) => tr.peaks.forEach((pk, k) => order.push({ ti, k, t: pk.m.peakT })));
+  order.sort((u, v) => u.t - v.t);
+  const out = { t: inp.t, traces, order, recName: rec.name };
+  pmi.cache.set(key, out);
+  return out;
+}
+
+function pmiHTML() {
+  const recs = pmiRecs();
+  if (!recs.length) return '';
+  if (!recs.some((r) => r.i === pmi.rec)) {
+    const cur = recs.find((r) => r.i === evRecIdx);
+    pmi.rec = (cur || recs[0]).i; pmi.sel = null; pmi.win = null;
+  }
+  const rec = recs.find((r) => r.i === pmi.rec);
+  const segs = rec.src.segNames.map((s) => String(s).toLowerCase());
+  if (!segs.includes(pmi.seg)) { pmi.seg = segs.includes('t2') ? 't2' : segs[0]; pmi.sel = null; }
+  const hasR = !!rec.src.Mright;
+  if (!hasR) pmi.side = 'L';
+  const opt = (v, label, on) => `<option value="${v}"${on ? ' selected' : ''}>${label}</option>`;
+  return `<div class="card" style="margin-bottom:16px">
+    <h2>Peak inspector</h2>
+    <p class="hint">One trace close up, with what was measured drawn on it. The
+      solid line is the trace the metrics come from &mdash; smoothed, and
+      drift-removed when that is on &mdash; so the onset and offset are
+      crossings of that line, not of the faint one behind it. Click a peak, or
+      step with &#9664;/&#9654; or the arrow keys. Drag across the plot to
+      zoom, Ctrl&nbsp;+&nbsp;wheel to zoom at the cursor, Shift&nbsp;+&nbsp;drag
+      to pan, double-click for the whole recording; click the strip below to
+      jump there.</p>
+    <div class="toolbar" style="font-size:12px">
+      <label${recs.length > 1 ? '' : ' style="display:none"'}>recording
+        <select id="pmi-rec">${recs.map((r) => opt(r.i, r.name, r.i === pmi.rec)).join('')}</select></label>
+      <label>segment <select id="pmi-seg">${segs.map((s) =>
+    opt(s, s.toUpperCase(), s === pmi.seg)).join('')}</select></label>
+      <label title="One side at a time keeps the marks readable; both overlays
+left and right on one scale.">side <select id="pmi-side"${hasR ? '' : ' disabled'}>
+        ${opt('L', 'left', pmi.side === 'L')}${opt('R', 'right', pmi.side === 'R')}
+        ${opt('both', 'both', pmi.side === 'both')}</select></label>
+      <span style="width:8px"></span>
+      <button class="icon-btn" id="pmi-prev" title="Previous peak (left arrow)">&#9664; peak</button>
+      <span id="pmi-pos" style="color:var(--text-muted);min-width:96px;text-align:center"></span>
+      <button class="icon-btn" id="pmi-next" title="Next peak (right arrow)">peak &#9654;</button>
+      <span style="width:8px"></span>
+      <button class="icon-btn" id="pmi-zin" title="Zoom in (+)">+</button>
+      <button class="icon-btn" id="pmi-zout" title="Zoom out (&minus;)">&minus;</button>
+      <button class="icon-btn" id="pmi-all" title="Whole recording">whole</button>
+      <span style="flex:1"></span>
+      <button class="icon-btn" id="pmi-png">PNG</button>
+      <button class="icon-btn" id="pmi-pdf">PDF</button>
+    </div>
+    <div class="plotwrap"><canvas class="plot" id="cv-pmi" tabindex="0"
+      style="outline:none"></canvas></div>
+    <div id="pmi-readout" style="margin-top:8px"></div>
+  </div>`;
+}
+
+/** Move the selection by `dir` peaks, bringing it into view. */
+function pmiStep(dir) {
+  const D = pmiTraces();
+  if (!D || !D.order.length) return;
+  let i = pmi.sel ? D.order.findIndex((o) => o.ti === pmi.sel.ti && o.k === pmi.sel.k) : -1;
+  if (i < 0) {
+    // Nothing selected yet: start from the view, not from the recording's start.
+    const from = pmi.win ? pmi.win[0] : -Infinity;
+    i = D.order.findIndex((o) => o.t >= from);
+    if (i < 0) i = 0;
+    if (dir < 0 && i > 0) i -= 1;
+  } else {
+    i = Math.max(0, Math.min(D.order.length - 1, i + dir));
+  }
+  const o = D.order[i];
+  pmi.sel = { ti: o.ti, k: o.k };
+  const m = D.traces[o.ti].peaks[o.k].m;
+  // The window most recently ASKED for, which may not be drawn yet: steps
+  // faster than the screen redraws would otherwise each start from a stale view.
+  const full = D.t[D.t.length - 1] - D.t[0];
+  const zoomed = PMIW.t1 - PMIW.t0 < full - 1e-9;
+  const a = PMIW.t0, b = PMIW.t1;
+  const span = zoomed ? b - a : Math.min(PMI_STEP_SPAN, full);
+  // Recentre only when the peak's extent is not already comfortably in view,
+  // so stepping through a dense stretch does not shift it every keypress.
+  const margin = span * 0.1;
+  if (!zoomed || m.onT < a + margin || m.offT > b - margin) {
+    PMIW.set(m.peakT - span / 2, m.peakT + span / 2);
+  } else {
+    pmiDraw();
+  }
+}
+
+function pmiReadout(D) {
+  const host = $('pmi-readout');
+  if (!host) return;
+  const pos = $('pmi-pos');
+  const silentNote = D.traces.filter((tr) => tr.silent)
+    .map((tr) => `${tr.label} is below the minimum range and was not analysed`);
+  if (!pmi.sel || !D.traces[pmi.sel.ti] || !D.traces[pmi.sel.ti].peaks[pmi.sel.k]) {
+    if (pos) pos.textContent = `${D.order.length} peak${D.order.length === 1 ? '' : 's'}`;
+    host.innerHTML = `<div class="hint">${silentNote.length ? `${silentNote.join('; ')}. ` : ''}
+      Select a peak to see its measurements.</div>`;
+    return;
+  }
+  const tr = D.traces[pmi.sel.ti];
+  const pk = tr.peaks[pmi.sel.k];
+  const m = pk.m;
+  const i = D.order.findIndex((o) => o.ti === pmi.sel.ti && o.k === pmi.sel.k);
+  if (pos) pos.textContent = `peak ${i + 1} of ${D.order.length}`;
+  const f = (v, d = 3) => (Number.isFinite(v) ? v.toFixed(d) : '—');
+  const cell = (label, value, title = '') => `<div${title ? ` title="${title}"` : ''}
+      style="border:1px solid var(--border);border-radius:6px;padding:5px 9px;min-width:112px">
+      <div style="font-size:10.5px;color:var(--text-muted)">${label}</div>
+      <div style="font:12.5px var(--mono)">${value}</div></div>`;
+  const sw = COMPOSITION_COLOUR[pk.cls] ? swatch(pk.cls) : '';
+  host.innerHTML = `<div style="display:flex;flex-wrap:wrap;gap:6px">
+    ${cell('time (s)', f(m.peakT, 2))}
+    ${cell('side', tr.label)}
+    ${cell('class', `${sw}${pk.cls}`)}
+    ${cell('baseline', `${f(m.baseline)} ${m.baselineLocal ? 'local' : 'global'}`)}
+    ${PM_METRICS.map((met) => cell(pmLabel(met), f(met.from({ m })))).join('')}
+    ${cell('truncated', m.truncated ? 'yes' : 'no', m.truncated
+    ? 'The next event arrived before this one came back down, so its duration, decay and fall rate are not measured.'
+    : '')}
+  </div>${silentNote.length ? `<div class="hint">${silentNote.join('; ')}.</div>` : ''}`;
+}
+
+function pmiDraw() {
+  const cv = $('cv-pmi');
+  if (!cv) return;
+  const D = pmiTraces();
+  if (!D) return;
+  const muted = cssVar('--text-muted') || '#888';
+  const traces = D.traces.map((tr) => ({
+    ...tr,
+    col: cssVar(tr.colVar) || (tr.side === 'L' ? '#cc3311' : '#0077bb'),
+    peaks: tr.peaks.map((pk) => ({
+      ...pk, col: (COMPOSITION_COLOUR[pk.cls] && cssVar(COMPOSITION_COLOUR[pk.cls])) || muted,
+    })),
+  }));
+  const lo0 = D.t[0], hi0 = D.t[D.t.length - 1];
+  // A window carried over from a longer recording may not fit this one.
+  if (pmi.win && (pmi.win[1] <= lo0 || pmi.win[0] >= hi0)) pmi.win = null;
+  const win = pmi.win
+    ? [Math.max(lo0, pmi.win[0]), Math.min(hi0, pmi.win[1])] : null;
+  const a = evResult;
+  const sideText = pmi.side === 'both' ? 'both sides' : `${pmi.side === 'L' ? 'left' : 'right'} side`;
+  const geo = drawPeakInspector(cv, {
+    t: D.t, traces, win, sel: pmi.sel,
+    unit: pmSignalUnit(),
+    rawLabel: a && a.dff ? 'ΔF/F₀ before smoothing' : 'trace before smoothing',
+    title: `${D.recName} — ${String(pmi.seg).toUpperCase()}, ${sideText} · `
+      + `${D.order.length} peak${D.order.length === 1 ? '' : 's'}`,
+  });
+  if (!geo) return;
+  PMIW.sync(geo.t0, geo.t1, lo0, hi0);
+  pmiReadout(D);
+  /*
+   * Wired once per canvas, reading the layout through `G` when an event
+   * fires. This canvas is redrawn in place — stepping and zooming do not
+   * rebuild it, so it keeps focus for the arrow keys — and attaching on every
+   * draw would stack the handlers until one wheel turn zoomed five times.
+   */
+  const G = pmi.geo || (pmi.geo = {});
+  Object.assign(G, geo);
+  if (cv.dataset.wired) return;
+  cv.dataset.wired = '1';
+  attachPlotZoom(cv, G, PMIW, (x, y) => {
+    let best = null, bd = 12 * 12;
+    for (const h of G.hits) {
+      const d = (h.x - x) ** 2 + (h.y - y) ** 2;
+      if (d < bd) { bd = d; best = h; }
+    }
+    if (best) { pmi.sel = { ti: best.ti, k: best.k }; pmiDraw(); }
+  });
+  // The overview strip: click or drag to move the window there.
+  cv.addEventListener('mousedown', (e) => {
+    const r = cv.getBoundingClientRect();
+    const y = e.clientY - r.top;
+    if (e.button !== 0 || y < G.ovTop || y > G.ovBot) return;
+    e.preventDefault();
+    const { lo0: L0, hi0: H0 } = G;
+    const span = pmi.win ? G.t1 - G.t0 : Math.min(PMI_STEP_SPAN, H0 - L0);
+    const go = (cx) => {
+      const c = L0 + ((cx - r.left - G.padL) / G.plotW) * (H0 - L0);
+      PMIW.set(c - span / 2, c + span / 2);
+    };
+    go(e.clientX);
+    const move = (ev) => go(ev.clientX);
+    const up = () => {
+      window.removeEventListener('mousemove', move);
+      window.removeEventListener('mouseup', up);
+    };
+    window.addEventListener('mousemove', move);
+    window.addEventListener('mouseup', up);
+  });
+}
+
+function pmiWire() {
+  if (!$('cv-pmi')) return;
+  $('pmi-rec').addEventListener('change', (e) => {
+    // A different recording has its own length, so the window starts over.
+    pmi.rec = Number(e.target.value); pmi.sel = null; pmi.win = null;
+    renderPeakMetrics();
+  });
+  // Segment and side keep the window: the same moment in a neighbouring
+  // segment, or on the other side, is usually the next thing to look at.
+  $('pmi-seg').addEventListener('change', (e) => { pmi.seg = e.target.value; pmi.sel = null; pmiDraw(); });
+  $('pmi-side').addEventListener('change', (e) => { pmi.side = e.target.value; pmi.sel = null; pmiDraw(); });
+  $('pmi-prev').addEventListener('click', () => pmiStep(-1));
+  $('pmi-next').addEventListener('click', () => pmiStep(1));
+  $('pmi-zin').addEventListener('click', () => PMIW.zoom(0.5));
+  $('pmi-zout').addEventListener('click', () => PMIW.zoom(2));
+  $('pmi-all').addEventListener('click', () => PMIW.whole());
+  $('cv-pmi').addEventListener('keydown', (e) => {
+    const act = { ArrowLeft: () => pmiStep(-1), ArrowRight: () => pmiStep(1),
+      '+': () => PMIW.zoom(0.5), '=': () => PMIW.zoom(0.5), '-': () => PMIW.zoom(2) }[e.key];
+    if (act) { e.preventDefault(); act(); }
+  });
+  $('pmi-png').addEventListener('click',
+    () => exportFigure('png', { canvas: $('cv-pmi'), name: 'peak_inspector' }));
+  $('pmi-pdf').addEventListener('click',
+    () => exportFigure('pdf', { name: 'peak_inspector', sheets: [['cv-pmi']] }));
+}
+
 function renderPeakMetrics() {
   const host = $('peakmet-host');
   if (!host) return;
@@ -4225,7 +4610,7 @@ function renderPeakMetrics() {
   w && w.exact ? '<span style="color:var(--text-muted)" title="exact">*</span>' : ''}</td></tr>`;
   }).join('');
 
-  host.innerHTML = `<div class="card">
+  host.innerHTML = `${pmiHTML()}<div class="card">
     <h2>Peak metrics</h2>
     <p class="hint">Measurements of the individual peaks that the event
       detection found, grouped by the component each peak belongs to. Because
@@ -4377,6 +4762,8 @@ question is how a property varies along the animal.">sheet
   // exporting a figure with no tables behind it.
   pmDrawTables();
   pmWire(peaks, classes, segs);
+  pmiWire();
+  pmiDraw();
 }
 
 /** The by-segment sheet. */

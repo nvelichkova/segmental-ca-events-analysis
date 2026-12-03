@@ -20,7 +20,7 @@
 import { percentile, median } from '../src/numeric.mjs';
 import { gaussianFilter1d, std, madSigma, prominenceForSensitivity } from '../src/prominence.mjs';
 import { smoothingSamples } from '../src/peakmetrics.mjs';
-import { parseCSV, analyseMatrix, DEFAULT_PARAMS } from '../src/events.mjs';
+import { parseCSV, analyseMatrix, DEFAULT_PARAMS, prominenceBursts } from '../src/events.mjs';
 import { SOURCE_SYMBOLS, sliceSymbol } from '../src/docsource.mjs';
 
 let failed = 0;
@@ -166,17 +166,31 @@ console.log('\npipeline, on a synthetic recording');
   const rows = [names.join(',')];
   for (let i = 0; i < nFrames; i++) rows.push(cols.map((c) => c[i].toFixed(4)).join(','));
 
-  const rec = parseCSV(rows.join('\n'), { fps, dff: true, dffWindow: 1000, dffPercent: true });
+  const rec = parseCSV(rows.join('\n'), { fps, dff: true, dffWindowS: 60, dffPercent: true });
   ok('every ROI column was read', rec.M.length === SEGS.length && rec.Mright.length === SEGS.length);
   ok('segments are ordered anterior to posterior',
     rec.segNames.join(',').toLowerCase() === SEGS.join(','), rec.segNames.join(','));
 
+  /*
+   * The page's own pipeline: prominence detection, network grouping.
+   *
+   * Passed as `params`. It used to go in as `p`, which analyseMatrix does not
+   * read, so this ran on DEFAULT_PARAMS — the threshold detector and onset
+   * chainer, which the page does not use — and passed while testing none of
+   * what a user runs. The ΔF/F₀ window had the same fault (`dffWindow` for
+   * `dffWindowS`); 60 s is the value that was in effect.
+   *
+   * Smoothing in seconds, not 'relative': 0.2 relative is 0.3 of a frame on a
+   * 1,500-frame recording, which is no smoothing at all, and the decays then
+   * break into secondary peaks (643 where there are 400). 0.4 s is two frames
+   * at 5 fps, a smoothing a methods section could state.
+   */
   const p = { ...DEFAULT_PARAMS, detector: 'prominence', chainer: 'network',
-    sensitivity: 6, gaussOn: true, gaussSigma: 0.2, sigmaUnit: 'relative',
+    sensitivity: 6, gaussOn: true, gaussSigma: 0.4, sigmaUnit: 'seconds',
     alsOn: true, propTol: 1.8, symTol: 0.25, burstDuration: 0.5, minRange: 2 };
-  const a = analyseMatrix({ ...rec, p, asymMode: 'chain' });
+  const a = analyseMatrix({ ...rec, params: p, asymMode: 'chain' });
 
-  const counts = { peaks: a.peaks ? a.peaks.length : NaN,
+  const counts = { peaks: a.peakTags ? a.peakTags.length : NaN,
     events: a.events.length, components: a.network ? a.network.components : NaN };
   console.log(`  counts: ${JSON.stringify(counts)}`);
   /*
@@ -192,8 +206,32 @@ console.log('\npipeline, on a synthetic recording');
     JSON.stringify(byType));
   ok('one event per cycle, give or take one',
     Math.abs(a.events.length - 25) <= 1, `${a.events.length} events`);
+  // 25 waves through 8 segments on 2 sides: one peak per trace per wave.
+  ok('one peak per trace per wave, within 2%',
+    Math.abs(counts.peaks - 25 * 16) <= 8, `${counts.peaks} peaks`);
+  ok('it ran the pipeline the page runs',
+    !!a.params && a.params.detector === 'prominence' && a.params.chainer === 'network');
   ok('every event spans more than one segment',
     a.events.every((e) => !e.segs || e.segs.length > 1));
+
+  /*
+   * The peak inspector draws `prepared` and the metrics from the same call,
+   * and the figure is only honest if those belong together: every maximum
+   * and baseline it marks has to sit on the line it is drawn against.
+   */
+  const bs = prominenceBursts(rec.M[0], rec.t, p);
+  const y = bs.prepared;
+  ok('the detector returns the trace it measured', !!y && y.length === rec.t.length);
+  ok('every peak value is read off that trace',
+    bs.length > 0 && bs.every((b) => b.metrics && b.metrics.value === y[b.metrics.peakIndex]),
+    `${bs.length} peaks`);
+  ok('onset and offset are crossings of that trace at 30%',
+    bs.filter((b) => b.metrics.riseTime !== null && !b.metrics.truncated).every((b) => {
+      const m = b.metrics, thr = m.baseline + 0.3 * m.amplitude;
+      return y[m.onIndex] <= thr && y[m.offIndex] <= thr && y[m.onIndex + 1] > thr;
+    }));
+  const flat = prominenceBursts(new Float64Array(rec.t.length).fill(1), rec.t, p);
+  ok('a row with no peaks still carries its trace', flat.length === 0 && !!flat.prepared);
 }
 
 console.log(failed ? `\n${failed} FAILED` : '\nALL PASS');

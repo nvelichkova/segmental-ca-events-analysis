@@ -526,7 +526,7 @@ table.metrics tr:hover td { background: var(--surface-2); }
     <span class="spacer"></span>
     <span id="status" class="sub"></span>
     <button class="icon-btn" id="copy-link" title="Copy a link that restores these settings. The recording is not included.">link</button>
-    <button class="icon-btn" id="ev-params" title="Save the current settings as a JSON file.">save settings</button>
+    <button class="icon-btn" id="ev-params" title="Save the current settings as a JSON file, choosing where (Chrome and Edge; other browsers download it).">save settings</button>
     <button class="icon-btn" id="ev-params-in" title="Load settings from a JSON file.">load settings</button>
     <input type="file" id="file-params" accept=".json" style="display:none">
     <button class="icon-btn" id="theme" title="Switch between light and dark">◐ theme</button>
@@ -2074,7 +2074,13 @@ function prominenceBursts(x, t, p = DEFAULT_PARAMS) {
   }
   const prom = prominenceForSensitivity(y, p.sensitivity, p.noiseEst);
   const { peaks } = findPeaks(y, { prominence: prom });
-  if (!peaks.length) return [];
+  if (!peaks.length) {
+    // Still carries the prepared trace, so a row with no peaks can be shown as
+    // the detector saw it rather than not at all.
+    const none = [];
+    none.prepared = y; none.promThreshold = prom;
+    return none;
+  }
   const nb = peakBoundaries(y, peaks);
   const nrm = normaliseTrace(x);
   /*
@@ -3997,7 +4003,7 @@ function drawTransition(cv, { T, colours, title = null }) {
  */
 function drawTracesWithEvents(cv, {
   t, M, Mright = null, segNames, events = [], types, colours, perSeg = null,
-  ranges = null, title = null, rowH = 30, laneH = 18, unit = '', marker = 'block',
+  ranges = null, title = null, rowH = 44, laneH = 18, unit = '', marker = 'block',
   perSegL = null, perSegR = null, peakR = 2.4, yMode = 'own', traceAlpha = 0.8,
   network = null, edgeW = 0, unitShort = '', spanMode = 'extent',
 }) {
@@ -4263,7 +4269,7 @@ function drawTracesWithEvents(cv, {
      * A READABLE Y AXIS: ticks with numbers, not just a stated span.
      *
      * Two per row — the bottom of the row and a round value above it — which
-     * is as many as 30 px of row height can carry legibly, and enough to read
+     * is as many as a 44 px row carries legibly, and enough to read
      * a peak off by eye. On a shared scale every row gets the same pair, so
      * the rows can be compared directly; on its own range each row is
      * labelled with its own, because nothing else would be true of it.
@@ -6068,6 +6074,322 @@ function drawTables(cv, { tables, title = null }) {
   }
 }
 
+/**
+ * One trace close up, marked with what the peak metrics measured on it.
+ *
+ * The solid line is the trace the metrics were taken from — smoothed, and
+ * drift-removed when that is on — not the ΔF/F₀ trace the Events figure
+ * draws, which is shown faint behind it. The 30% onset and offset are
+ * crossings of the SOLID line; against the faint one they would look wrong
+ * wherever smoothing has moved the signal, and that is the confusion this
+ * figure exists to clear up.
+ *
+ * For each peak: the baseline it was measured from (dashed), the 30% level
+ * the onset and offset are crossings of (dotted), the rise and decay as shaded
+ * areas, the amplitude as a bar, and the onset and offset as dots — hollow
+ * where none was found. A truncated peak has a faint decay and a dashed end,
+ * because the next event arrived before it came back down and its offset is
+ * where the search stopped, not a measured one. Colour is the class of the
+ * component the peak belongs to.
+ *
+ * Wider than `detailSpan` seconds only the selected peak is fully annotated;
+ * the rest keep their class-coloured ring. Every annotation on every peak at
+ * a whole-recording span is a solid block of marks, not a figure.
+ *
+ * traces: [{ label, col, raw, y, peaks: [{ m, cls, col }] }]
+ * win:    [t0, t1], or null for the whole recording
+ * sel:    { ti, k } — trace index and peak index of the selected peak
+ */
+function drawPeakInspector(cv, {
+  t, traces, win = null, sel = null, unit = '', title = null,
+  threshold = 0.30, detailSpan = 120, mainH = 300, ovH = 44,
+  rawLabel = 'ΔF/F₀ before smoothing',
+}) {
+  const sans = cssVar('--sans') || 'sans-serif';
+  const mono = cssVar('--mono') || 'monospace';
+  const ink = cssVar('--text-primary'), ink2 = cssVar('--text-secondary');
+  const muted = cssVar('--text-muted'), grid = cssVar('--grid'), border = cssVar('--border');
+  const surf = cssVar('--surface-1') || '#ffffff';
+  const accent = cssVar('--series-1') || '#2a6fdb';
+
+  const padL = 64, padR = 16, padT = title ? 50 : 30;
+  const yTop = padT, yBot = padT + mainH;
+  const ovTop = yBot + 30, ovBot = ovTop + ovH;
+  const H = ovBot + 40;
+  const { ctx, w } = setupCanvas(cv, H);
+  const plotW = w - padL - padR;
+  const n = t.length;
+  const lo0 = t[0], hi0 = t[n - 1];
+  const t0 = win ? win[0] : lo0, t1 = win ? win[1] : hi0;
+  const X = (s) => padL + ((s - t0) / Math.max(t1 - t0, 1e-9)) * plotW;
+  const idxAt = (s) => {
+    let a = 0, b = n - 1;
+    while (a < b) { const m = (a + b) >> 1; if (t[m] < s) a = m + 1; else b = m; }
+    return a;
+  };
+  const i0 = Math.max(0, idxAt(t0) - 1), i1 = Math.min(n - 1, idxAt(t1) + 1);
+  const detail = (t1 - t0) <= detailSpan;
+
+  // ---- y range over what is in view, both lines and every visible baseline
+  let lo = Infinity, hi = -Infinity;
+  for (const tr of traces) {
+    for (const arr of [tr.raw, tr.y]) {
+      if (!arr) continue;
+      for (let j = i0; j <= i1; j++) {
+        const v = arr[j];
+        if (v < lo) lo = v; if (v > hi) hi = v;
+      }
+    }
+    for (const p of tr.peaks) {
+      if (p.m.offT < t0 || p.m.onT > t1) continue;
+      if (p.m.baseline < lo) lo = p.m.baseline;
+    }
+  }
+  if (!(hi > lo)) { lo = (Number.isFinite(lo) ? lo : 0) - 1; hi = lo + 2; }
+  const padY = (hi - lo) * 0.08;
+  lo -= padY; hi += padY;
+  const Y = (v) => yBot - ((v - lo) / (hi - lo)) * mainH;
+  const Yc = (v) => Math.max(yTop, Math.min(yBot, Y(v)));
+  const Xc = (s) => Math.max(padL, Math.min(padL + plotW, X(s)));
+
+  // ---- title and key
+  ctx.textBaseline = 'alphabetic';
+  if (title) {
+    ctx.fillStyle = ink; ctx.font = `600 12px ${sans}`; ctx.textAlign = 'left';
+    ctx.fillText(title, padL, 16);
+  }
+  {
+    const ky = title ? 34 : 14;
+    let kx = padL;
+    ctx.font = `10px ${sans}`; ctx.textBaseline = 'middle'; ctx.textAlign = 'left';
+    const item = (draw, label) => {
+      draw(kx, ky);
+      ctx.fillStyle = ink2;
+      ctx.fillText(label, kx + 24, ky);
+      kx += 24 + ctx.measureText(label).width + 16;
+    };
+    const seg = (dash, alpha, lw) => (x, y) => {
+      ctx.save(); ctx.strokeStyle = ink2; ctx.globalAlpha = alpha; ctx.lineWidth = lw;
+      ctx.setLineDash(dash);
+      ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(x + 18, y); ctx.stroke(); ctx.restore();
+    };
+    item(seg([], 1, 1.6), 'measured trace');
+    item(seg([], 0.35, 1), rawLabel);
+    item(seg([5, 4], 0.9, 1), 'baseline');
+    item(seg([2, 3], 0.9, 1), `${Math.round(threshold * 100)}% level`);
+    item((x, y) => {
+      ctx.save(); ctx.fillStyle = ink2; ctx.globalAlpha = 0.42;
+      ctx.fillRect(x, y - 5, 9, 10); ctx.globalAlpha = 0.12; ctx.fillRect(x + 9, y - 5, 9, 10);
+      ctx.restore();
+    }, 'rise · decay');
+    item((x, y) => {
+      ctx.save(); ctx.strokeStyle = ink2; ctx.lineWidth = 1.5;
+      ctx.beginPath(); ctx.moveTo(x + 9, y + 6); ctx.lineTo(x + 9, y - 6); ctx.stroke();
+      ctx.restore();
+    }, 'amplitude');
+    item((x, y) => {
+      ctx.save(); ctx.fillStyle = ink2;
+      ctx.beginPath(); ctx.arc(x + 5, y, 3, 0, Math.PI * 2); ctx.fill();
+      ctx.strokeStyle = ink2; ctx.lineWidth = 1.2;
+      ctx.beginPath(); ctx.arc(x + 14, y, 3, 0, Math.PI * 2); ctx.stroke();
+      ctx.restore();
+    }, 'onset/offset · not found');
+    if (!detail) {
+      ctx.fillStyle = muted;
+      ctx.fillText(`zoom below ${detailSpan} s to mark every peak`, kx, ky);
+    }
+  }
+
+  // ---- grid and axes
+  const xt = niceTicks(t0, t1, 9);
+  const yt = niceTicks(lo, hi, 6);
+  const yStep = yt.length > 1 ? yt[1] - yt[0] : (hi - lo);
+  ctx.strokeStyle = grid; ctx.lineWidth = 1; ctx.beginPath();
+  for (const v of xt) { const x = Math.round(X(v)) + 0.5; ctx.moveTo(x, yTop); ctx.lineTo(x, yBot); }
+  for (const v of yt) { const y = Math.round(Y(v)) + 0.5; ctx.moveTo(padL, y); ctx.lineTo(padL + plotW, y); }
+  ctx.stroke();
+  ctx.fillStyle = muted; ctx.font = `10px ${mono}`;
+  ctx.textAlign = 'right'; ctx.textBaseline = 'middle';
+  for (const v of yt) ctx.fillText(fmtTick(v, yStep), padL - 6, Y(v));
+  const xStep = xt.length > 1 ? xt[1] - xt[0] : (t1 - t0);
+  ctx.textAlign = 'center'; ctx.textBaseline = 'top';
+  for (const v of xt) ctx.fillText(fmtTick(v, xStep), X(v), yBot + 5);
+
+  const step = Math.max(1, Math.floor((i1 - i0) / (plotW * 2)));
+  const line = (arr, col, alpha, lw) => {
+    if (!arr) return;
+    ctx.save();
+    ctx.globalAlpha = alpha; ctx.strokeStyle = col; ctx.lineWidth = lw;
+    ctx.beginPath();
+    for (let j = i0; j <= i1; j += step) {
+      const px = Xc(t[j]), py = Yc(arr[j]);
+      if (j === i0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+    }
+    ctx.stroke();
+    ctx.restore();
+  };
+  // Shade between the measured trace and the baseline over [a, b] (indices).
+  const area = (y, a, b, base, col, alpha) => {
+    a = Math.max(a, i0); b = Math.min(b, i1);
+    if (b <= a) return;
+    ctx.save(); ctx.globalAlpha = alpha; ctx.fillStyle = col;
+    ctx.beginPath();
+    ctx.moveTo(Xc(t[a]), Yc(base));
+    for (let j = a; j <= b; j++) ctx.lineTo(Xc(t[j]), Yc(y[j]));
+    ctx.lineTo(Xc(t[b]), Yc(base));
+    ctx.closePath(); ctx.fill(); ctx.restore();
+  };
+  const hline = (v, ta, tb, col, dash) => {
+    if (tb < t0 || ta > t1) return;
+    ctx.save(); ctx.strokeStyle = col; ctx.lineWidth = 1; ctx.globalAlpha = 0.9;
+    ctx.setLineDash(dash);
+    const y = Math.round(Yc(v)) + 0.5;
+    ctx.beginPath(); ctx.moveTo(Xc(ta), y); ctx.lineTo(Xc(tb), y); ctx.stroke();
+    ctx.restore();
+  };
+  const visible = (m) => m.offT >= t0 && m.onT <= t1;
+  const isSel = (ti, k) => sel && sel.ti === ti && sel.k === k;
+
+  // ---- the selected peak's extent, behind everything
+  if (sel && traces[sel.ti] && traces[sel.ti].peaks[sel.k]) {
+    const m = traces[sel.ti].peaks[sel.k].m;
+    if (visible(m)) {
+      ctx.save(); ctx.fillStyle = accent; ctx.globalAlpha = 0.07;
+      ctx.fillRect(Xc(m.onT), yTop, Math.max(2, Xc(m.offT) - Xc(m.onT)), mainH);
+      ctx.restore();
+    }
+  }
+
+  // ---- traces before smoothing, faint
+  for (const tr of traces) line(tr.raw, tr.col, 0.3, 1);
+
+  // ---- rise and decay areas
+  traces.forEach((tr, ti) => {
+    if (!tr.y) return;
+    tr.peaks.forEach((p, k) => {
+      const m = p.m;
+      if (!visible(m) || !(detail || isSel(ti, k))) return;
+      area(tr.y, m.onIndex, m.peakIndex, m.baseline, p.col, 0.42);
+      area(tr.y, m.peakIndex, m.offIndex, m.baseline, p.col, m.truncated ? 0.05 : 0.14);
+    });
+  });
+
+  // ---- the measured traces
+  for (const tr of traces) line(tr.y, tr.col, 1, 1.6);
+
+  // ---- per-peak marks
+  const hits = [];
+  traces.forEach((tr, ti) => {
+    if (!tr.y) return;
+    tr.peaks.forEach((p, k) => {
+      const m = p.m;
+      if (m.peakT < t0 || m.peakT > t1) {
+        if (!visible(m)) return;
+      }
+      const full = detail || isSel(ti, k);
+      const px = X(m.peakT), py = Yc(m.value);
+      if (full && visible(m)) {
+        hline(m.baseline, m.onT, m.offT, ink2, [5, 4]);
+        hline(m.baseline + threshold * m.amplitude, m.onT, m.offT, ink2, [2, 3]);
+        if (m.peakT >= t0 && m.peakT <= t1) {
+          // Amplitude: from the baseline up to the maximum.
+          ctx.save(); ctx.strokeStyle = p.col; ctx.lineWidth = 1.5;
+          const yb = Yc(m.baseline);
+          ctx.beginPath(); ctx.moveTo(Math.round(px) + 0.5, yb); ctx.lineTo(Math.round(px) + 0.5, py);
+          ctx.moveTo(px - 3, yb); ctx.lineTo(px + 3, yb);
+          ctx.stroke(); ctx.restore();
+        }
+        const dot = (ts, v, found) => {
+          if (ts < t0 || ts > t1) return;
+          ctx.beginPath(); ctx.arc(X(ts), Yc(v), 3.2, 0, Math.PI * 2);
+          if (found) {
+            ctx.fillStyle = p.col; ctx.fill();
+            ctx.strokeStyle = surf; ctx.lineWidth = 1; ctx.stroke();
+          } else {
+            ctx.fillStyle = surf; ctx.fill();
+            ctx.strokeStyle = p.col; ctx.lineWidth = 1.4; ctx.stroke();
+          }
+        };
+        dot(m.onT, tr.y[m.onIndex], m.riseTime !== null);
+        dot(m.offT, tr.y[m.offIndex], !m.truncated);
+        if (m.truncated && m.offT >= t0 && m.offT <= t1) {
+          ctx.save(); ctx.strokeStyle = p.col; ctx.globalAlpha = 0.8; ctx.setLineDash([3, 3]);
+          const xo = Math.round(X(m.offT)) + 0.5;
+          ctx.beginPath(); ctx.moveTo(xo, Yc(tr.y[m.offIndex]) - 14); ctx.lineTo(xo, Yc(m.baseline));
+          ctx.stroke(); ctx.restore();
+          ctx.fillStyle = p.col; ctx.font = `9px ${sans}`;
+          ctx.textAlign = 'center'; ctx.textBaseline = 'bottom';
+          ctx.fillText('truncated', xo, Yc(tr.y[m.offIndex]) - 15);
+        }
+      }
+      if (m.peakT >= t0 && m.peakT <= t1) {
+        const sl = isSel(ti, k);
+        ctx.beginPath(); ctx.arc(px, py, sl ? 6 : 4, 0, Math.PI * 2);
+        ctx.fillStyle = surf; ctx.fill();
+        ctx.strokeStyle = p.col; ctx.lineWidth = sl ? 2.6 : 1.5; ctx.stroke();
+        hits.push({ x: px, y: py, ti, k });
+      }
+    });
+  });
+
+  ctx.strokeStyle = border; ctx.lineWidth = 1;
+  ctx.strokeRect(padL + 0.5, yTop + 0.5, plotW - 1, mainH - 1);
+  if (unit) {
+    ctx.save();
+    ctx.fillStyle = ink2; ctx.font = `11px ${sans}`;
+    ctx.translate(14, yTop + mainH / 2); ctx.rotate(-Math.PI / 2);
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.fillText(unit, 0, 0);
+    ctx.restore();
+  }
+
+  // ---- overview: the whole recording, with the window marked
+  const OX = (s) => padL + ((s - lo0) / Math.max(hi0 - lo0, 1e-9)) * plotW;
+  let olo = Infinity, ohi = -Infinity;
+  for (const tr of traces) {
+    if (!tr.y) continue;
+    for (const v of tr.y) { if (v < olo) olo = v; if (v > ohi) ohi = v; }
+  }
+  if (!(ohi > olo)) { olo = 0; ohi = 1; }
+  const OY = (v) => ovBot - 3 - ((v - olo) / (ohi - olo)) * (ovH - 8);
+  ctx.fillStyle = muted; ctx.font = `10px ${sans}`;
+  ctx.textAlign = 'right'; ctx.textBaseline = 'middle';
+  ctx.fillText('whole', padL - 6, ovTop + ovH / 2 - 6);
+  ctx.fillText('recording', padL - 6, ovTop + ovH / 2 + 6);
+  const ostep = Math.max(1, Math.floor(n / (plotW * 2)));
+  for (const tr of traces) {
+    if (!tr.y) continue;
+    ctx.save(); ctx.strokeStyle = tr.col; ctx.lineWidth = 1; ctx.globalAlpha = 0.8;
+    ctx.beginPath();
+    for (let j = 0; j < n; j += ostep) {
+      if (j === 0) ctx.moveTo(OX(t[j]), OY(tr.y[j])); else ctx.lineTo(OX(t[j]), OY(tr.y[j]));
+    }
+    ctx.stroke(); ctx.restore();
+    for (const p of tr.peaks) {
+      ctx.fillStyle = p.col;
+      ctx.fillRect(Math.round(OX(p.m.peakT)), ovBot - 3, 1.5, 3);
+    }
+  }
+  if (win) {
+    const a = OX(t0), b = Math.max(OX(t1), a + 2);
+    ctx.save(); ctx.fillStyle = accent; ctx.globalAlpha = 0.14;
+    ctx.fillRect(a, ovTop, b - a, ovH);
+    ctx.globalAlpha = 1; ctx.strokeStyle = accent; ctx.lineWidth = 1.2;
+    ctx.strokeRect(a + 0.5, ovTop + 0.5, b - a - 1, ovH - 1);
+    ctx.restore();
+  }
+  ctx.strokeStyle = border; ctx.lineWidth = 1;
+  ctx.strokeRect(padL + 0.5, ovTop + 0.5, plotW - 1, ovH - 1);
+  const ot = niceTicks(lo0, hi0, 9);
+  ctx.fillStyle = muted; ctx.font = `10px ${mono}`;
+  ctx.textAlign = 'center'; ctx.textBaseline = 'top';
+  for (const v of ot) ctx.fillText(fmt(v), OX(v), ovBot + 4);
+  ctx.fillStyle = ink2; ctx.font = `11px ${sans}`;
+  ctx.fillText('time (s)', padL + plotW / 2, ovBot + 20);
+
+  return { padL, plotW, t0, t1, yTop, yBot, ovTop, ovBot, lo0, hi0, hits };
+}
+
 // ===== vector.mjs ==================================================
 /**
  * Recording 2D context, and vector emitters for it.
@@ -7868,14 +8190,19 @@ function addDocFigureExports() {
  * quietly carries someone's data is a surprise nobody wants.
  */
 const IMPORT_KEYS = ['fps', 'dff', 'dffwin', 'dffpct'];
+/*
+ * The choices that change the result without being numeric parameters:
+ * smoothing on/off, drift removal, the noise and baseline rules, the sigma
+ * unit, the asymmetry range and measure, and the class scheme. A file that
+ * left these out restored the thresholds but ran them through whatever the
+ * page happened to be set to.
+ */
+const CHOICE_KEYS = ['gauss', 'alsOn', 'noiseEst', 'baselineMode', 'sigmaUnit',
+  'asymsegmax', 'asym-mode', 'scheme'];
 
 function currentSettings() {
   const out = {};
-  for (const k of EV_PARAM_KEYS) {
-    const e = $(`ev-${k}`);
-    if (e) out[k] = e.type === 'checkbox' ? e.checked : e.value;
-  }
-  for (const k of IMPORT_KEYS) {
+  for (const k of [...EV_PARAM_KEYS, ...IMPORT_KEYS, ...CHOICE_KEYS]) {
     const e = $(`ev-${k}`);
     if (e) out[k] = e.type === 'checkbox' ? e.checked : e.value;
   }
@@ -7888,15 +8215,90 @@ function applySettings(obj) {
   for (const [k, v] of Object.entries(obj)) {
     const e = $(`ev-${k}`);
     if (!e) continue;
-    if (e.type === 'checkbox') e.checked = !!v; else e.value = String(v);
+    if (e.type === 'checkbox') e.checked = !!v;
+    else if (e.tagName === 'SELECT' && ![...e.options].some((o) => o.value === String(v))) {
+      // The asymmetry range lists only the segments of a loaded recording, so
+      // before an import the saved choice has no option to select. Held until
+      // syncAsymSegOpts builds the list, instead of quietly becoming "all".
+      e.dataset.want = String(v);
+    } else e.value = String(v);
     n++;
   }
+  /*
+   * A loaded value is a choice, not a default: without this, the next run
+   * recomputes minRange from the units and the ΔF/F₀ preset re-decides the
+   * checkbox, and the file's values are overwritten before they are used.
+   */
+  if ('minRange' in obj && $('ev-minRange')) $('ev-minRange').dataset.auto = '0';
+  if ('dff' in obj && $('ev-dff')) $('ev-dff').dataset.auto = '0';
+  // These two live in variables as well as in their selects, and the
+  // variables are what the analysis reads.
+  if ($('ev-asym-mode')) evAsymMode = $('ev-asym-mode').value || evAsymMode;
+  if ($('ev-scheme')) evScheme = $('ev-scheme').value || evScheme;
   return n;
 }
 
-function exportParams() {
-  download(`ca_events_params_${stamp()}.json`,
-    new Blob([JSON.stringify(currentSettings(), null, 1)], { type: 'application/json' }));
+/*
+ * Settings files go through a real Save / Open dialog where the browser has
+ * one (Chrome and Edge, including from a file:// page), so they can be kept
+ * beside the recordings they were used on. Both dialogs share an id, which
+ * makes the browser reopen the folder last used for settings rather than
+ * Downloads. Firefox and Safari have no such dialog; there the file downloads
+ * and loading uses the ordinary file chooser, exactly as before.
+ */
+const SETTINGS_PICKER = {
+  id: 'ca-events-settings',
+  startIn: 'documents',
+  types: [{ description: 'Analysis settings', accept: { 'application/json': ['.json'] } }],
+};
+
+async function exportParams() {
+  const name = `ca_events_params_${stamp()}.json`;
+  const blob = new Blob([JSON.stringify(currentSettings(), null, 1)], { type: 'application/json' });
+  if (!window.showSaveFilePicker) { download(name, blob); return; }
+  try {
+    const h = await window.showSaveFilePicker({ ...SETTINGS_PICKER, suggestedName: name });
+    const w = await h.createWritable();
+    await w.write(blob); await w.close();
+    $('status').textContent = `settings saved as ${h.name}`;
+  } catch (err) {
+    if (err && err.name === 'AbortError') return;   // the dialog was cancelled
+    // Anything else (a blocked folder, a policy) still gets the file out.
+    download(name, blob);
+  }
+}
+
+/** Apply a settings file, re-analysing whatever is already loaded. */
+async function loadSettingsFile(f) {
+  let n = 0;
+  try { n = applySettings(JSON.parse(await f.text())); } catch (err) { n = 0; }
+  if (!n) { $('status').textContent = `could not read ${f.name}`; return; }
+  syncDetectorUI();
+  if (evRecs.length) {
+    /*
+     * Re-read the recordings, then classify. Frame rate and ΔF/F₀ are
+     * applied while a file is parsed, so re-running on the matrix already in
+     * memory would use the new thresholds on data prepared under the old
+     * import settings.
+     */
+    reparseRecordings();
+    $('status').textContent = `${f.name} loaded — ${n} settings applied, `
+      + `${evRecs.length} recording${evRecs.length > 1 ? 's' : ''} re-analysed`;
+  } else {
+    $('status').textContent = `${f.name} loaded — ${n} settings, used when `
+      + 'you import recordings';
+  }
+}
+
+async function importParams() {
+  if (!window.showOpenFilePicker) { $('file-params').click(); return; }
+  try {
+    const [h] = await window.showOpenFilePicker(SETTINGS_PICKER);
+    if (h) await loadSettingsFile(await h.getFile());
+  } catch (err) {
+    if (err && err.name === 'AbortError') return;
+    $('file-params').click();
+  }
 }
 
 function encodeState() {
@@ -8671,10 +9073,10 @@ rather than being drawn on top of it; the CSV export carries every one.">
       });
     }
   }
-  $('ev-zoom-in').addEventListener('click', () => evZoomBy(0.5));
-  $('ev-zoom-out').addEventListener('click', () => evZoomBy(2));
-  $('ev-pan-l').addEventListener('click', () => evPanBy(-0.5));
-  $('ev-pan-r').addEventListener('click', () => evPanBy(0.5));
+  $('ev-zoom-in').addEventListener('click', () => EVW.zoom(0.5));
+  $('ev-zoom-out').addEventListener('click', () => EVW.zoom(2));
+  $('ev-pan-l').addEventListener('click', () => EVW.pan(-0.5));
+  $('ev-pan-r').addEventListener('click', () => EVW.pan(0.5));
   $('ev-win-all').addEventListener('click', () => {
     evWin = null; evWinStart = 0;
     $('ev-from').value = ''; $('ev-to').value = '';
@@ -8787,7 +9189,10 @@ function readEvParams() {
   if ($('ev-gsigma')) p.gaussSigma = Number($('ev-gsigma').value);
   p.chainer = evChainer;
   // A name, not a number, so it stays out of the numeric EV_PARAM_KEYS loop.
-  if ($('ev-asymsegmax')) p.asymSegMax = $('ev-asymsegmax').value || '';
+  if ($('ev-asymsegmax')) {
+    const s = $('ev-asymsegmax');
+    p.asymSegMax = s.value || s.dataset.want || '';
+  }
   if ($('ev-alsOn')) p.alsOn = $('ev-alsOn').checked;
   if ($('ev-noiseEst')) p.noiseEst = $('ev-noiseEst').value;
   if ($('ev-baselineMode')) p.baselineMode = $('ev-baselineMode').value;
@@ -9177,7 +9582,8 @@ function runEvents() {
 function syncAsymSegOpts(segNames) {
   const sel = $('ev-asymsegmax');
   if (!sel || !segNames || !segNames.length) return;
-  const want = sel.value;
+  const want = sel.dataset.want || sel.value;
+  delete sel.dataset.want;
   const sig = segNames.join(',');
   if (sel.dataset.sig === sig) return;
   sel.dataset.sig = sig;
@@ -9199,77 +9605,71 @@ function asymSegKept(a, name) {
 }
 
 /*
- * Zoom and pan on the events figure.
+ * Zoom and pan for the time-axis figures.
  *
- * None of this is a second window mechanism: every gesture ends by writing
- * evWin, exactly as typing into the from/to boxes does, so the boxes, the
- * "events in view" note and the figure cannot disagree. `evView` is only the
- * window as last DRAWN, which is what a relative gesture has to start from.
+ * A `timeWindow` holds the view as last DRAWN and turns gestures into a new
+ * window, which it hands to its `apply` callback once per animation frame —
+ * so a burst of wheel events costs one redraw, not thirty. `apply(null)` means
+ * "the whole recording". What a window is stored AS belongs to the figure: the
+ * events figure writes evWin, so its from/to boxes can never disagree with it.
  */
-let evView = null;          // { t0, t1, lo0, hi0 } of the figure on screen
-let evZoomPending = null;   // window waiting for the next animation frame
-
-/** Clamp a window into the recording and apply it, one render per frame. */
-function evSetWindow(f, g) {
-  if (!evView) return;
-  const { lo0, hi0 } = evView;
-  const full = hi0 - lo0;
-  let w = Math.min(full, Math.max(g - f, full / 2000, 1e-3));
-  f = Math.max(lo0, Math.min(f, hi0 - w));
-  g = f + w;
-  // Back at the whole recording: release the window rather than pin it, so
-  // the span preset and slider work again.
-  const whole = w >= full - 1e-9;
-  evZoomPending = whole ? 'all' : [f, g];
-  evView = { ...evView, t0: whole ? lo0 : f, t1: whole ? hi0 : g };
-  requestAnimationFrame(() => {
-    const p = evZoomPending;
-    evZoomPending = null;
-    if (!p) return;
-    if (p === 'all') { $('ev-win-all').click(); return; }
-    evWin = { from: p[0], to: p[1] };
-    $('ev-from').value = p[0].toFixed(1); $('ev-to').value = p[1].toFixed(1);
-    renderEvents();
-  });
-}
-
-/** Scale the view width by `k` around time `c` (the middle by default). */
-function evZoomBy(k, c = null) {
-  if (!evView) return;
-  const { t0, t1 } = evView;
-  if (c === null) c = (t0 + t1) / 2;
-  evSetWindow(c - (c - t0) * k, c + (t1 - c) * k);
-}
-
-/** Shift the view by `frac` of its own width. */
-function evPanBy(frac) {
-  if (!evView) return;
-  const { t0, t1 } = evView, d = (t1 - t0) * frac;
-  evSetWindow(t0 + d, t1 + d);
+function timeWindow(apply) {
+  const w = { t0: 0, t1: 1, lo0: 0, hi0: 1, pending: undefined };
+  /** Record what the figure actually drew, which gestures start from. */
+  w.sync = (t0, t1, lo0, hi0) => Object.assign(w, { t0, t1, lo0, hi0 });
+  w.set = (f, g) => {
+    const full = w.hi0 - w.lo0;
+    if (!(full > 0)) return;
+    const span = Math.min(full, Math.max(g - f, full / 2000, 1e-3));
+    f = Math.max(w.lo0, Math.min(f, w.hi0 - span));
+    // Back at the whole recording: release the window rather than pin it.
+    const whole = span >= full - 1e-9;
+    w.t0 = whole ? w.lo0 : f; w.t1 = whole ? w.hi0 : f + span;
+    const first = w.pending === undefined;
+    w.pending = whole ? null : [w.t0, w.t1];
+    if (first) {
+      requestAnimationFrame(() => {
+        const p = w.pending;
+        w.pending = undefined;
+        apply(p);
+      });
+    }
+  };
+  /** Scale the width by `k` around time `c` (the middle by default). */
+  w.zoom = (k, c = null) => {
+    if (c === null) c = (w.t0 + w.t1) / 2;
+    w.set(c - (c - w.t0) * k, c + (w.t1 - c) * k);
+  };
+  /** Shift by `frac` of the current width. */
+  w.pan = (frac) => { const d = (w.t1 - w.t0) * frac; w.set(w.t0 + d, w.t1 + d); };
+  w.whole = () => w.set(w.lo0, w.hi0);
+  return w;
 }
 
 /**
- * Mouse gestures on the figure. The canvas is rebuilt on every render, so
- * these are attached afresh each time and need no removal.
+ * Mouse gestures on a time-axis canvas. The canvases are rebuilt on every
+ * render, so these are attached afresh each time and need no removal.
  *
  *   Ctrl/Cmd + wheel (or trackpad pinch)  zoom at the cursor
  *   Shift + wheel, or horizontal scroll   pan
  *   drag                                  zoom to the selected time range
  *   Shift + drag                          pan
  *   double-click                          whole recording
+ *   click                                 `onClick(x, y)`, if given
  *
- * A plain wheel is left to scroll the page: the figure is taller than most
- * screens, and capturing the wheel would trap the reader inside it.
+ * A plain wheel is left to scroll the page: these figures are tall, and
+ * capturing the wheel would trap the reader inside them.
  */
-function attachEvZoom(cv, geo, lo0, hi0) {
-  const { padL, plotW, yTop, yBot } = geo;
-  evView = { t0: geo.t0, t1: geo.t1, lo0, hi0 };
+function attachPlotZoom(cv, geo, W, onClick = null) {
+  // Read when an event fires, not now: a canvas redrawn in place passes the
+  // same object with new values instead of attaching a second set of handlers.
   const local = (e) => {
     const r = cv.getBoundingClientRect();
     return { x: e.clientX - r.left, y: e.clientY - r.top };
   };
-  const inPlot = (p) => p.x >= padL && p.x <= padL + plotW && p.y >= yTop && p.y <= yBot;
-  const timeAt = (x) => evView.t0 + ((x - padL) / plotW) * (evView.t1 - evView.t0);
+  const inPlot = (p) => p.x >= geo.padL && p.x <= geo.padL + geo.plotW
+    && p.y >= geo.yTop && p.y <= geo.yBot;
+  const timeAt = (x) => W.t0 + ((x - geo.padL) / geo.plotW) * (W.t1 - W.t0);
 
   cv.addEventListener('mousemove', (e) => {
     cv.style.cursor = inPlot(local(e)) ? (e.shiftKey ? 'grab' : 'crosshair') : '';
@@ -9279,27 +9679,31 @@ function attachEvZoom(cv, geo, lo0, hi0) {
     if (!inPlot(p)) return;
     if (e.ctrlKey || e.metaKey) {
       e.preventDefault();
-      evZoomBy(Math.exp(Math.max(-1, Math.min(1, e.deltaY * 0.002))), timeAt(p.x));
+      W.zoom(Math.exp(Math.max(-1, Math.min(1, e.deltaY * 0.002))), timeAt(p.x));
     } else if (e.shiftKey || Math.abs(e.deltaX) > Math.abs(e.deltaY)) {
       e.preventDefault();
       const d = e.deltaX || e.deltaY;
-      evPanBy(Math.max(-0.5, Math.min(0.5, d * 0.001)));
+      W.pan(Math.max(-0.5, Math.min(0.5, d * 0.001)));
     }
   }, { passive: false });
   cv.addEventListener('dblclick', (e) => {
-    if (inPlot(local(e))) $('ev-win-all').click();
+    if (inPlot(local(e))) W.whole();
   });
   cv.addEventListener('mousedown', (e) => {
     const p0 = local(e);
     if (e.button !== 0 || !inPlot(p0)) return;
     e.preventDefault();
+    const { padL, plotW, yTop, yBot } = geo;
+    // preventDefault stops the browser focusing the canvas, and a focusable
+    // canvas (the inspector's) needs focus for its arrow keys.
+    if (cv.tabIndex >= 0) cv.focus({ preventScroll: true });
     const pan = e.shiftKey;
-    const start = { ...evView };
-    // Measured once: a pan re-renders, which replaces this canvas, and a
+    const start = { t0: W.t0, t1: W.t1 };
+    const sPerPx = (start.t1 - start.t0) / plotW;
+    // Measured once: a pan re-renders, which may replace this canvas, and a
     // detached element reports a zero rectangle.
     const r0 = cv.getBoundingClientRect();
     const at0 = (ev) => ({ x: ev.clientX - r0.left, y: ev.clientY - r0.top });
-    const sPerPx = (start.t1 - start.t0) / plotW;
     let box = null;
     if (!pan) {
       // The selection is a plain element over the canvas, so dragging it
@@ -9319,7 +9723,7 @@ function attachEvZoom(cv, geo, lo0, hi0) {
       const p = at0(ev);
       if (pan) {
         const d = -(p.x - p0.x) * sPerPx;
-        evSetWindow(start.t0 + d, start.t1 + d);
+        W.set(start.t0 + d, start.t1 + d);
       } else {
         const a = clampX(Math.min(p0.x, p.x)), b = clampX(Math.max(p0.x, p.x));
         box.style.left = `${cv.offsetLeft + a}px`;
@@ -9334,13 +9738,21 @@ function attachEvZoom(cv, geo, lo0, hi0) {
       const p = at0(ev);
       const a = clampX(Math.min(p0.x, p.x)), b = clampX(Math.max(p0.x, p.x));
       // A click, not a drag: leave the view alone.
-      if (b - a < 5) return;
-      evSetWindow(start.t0 + (a - padL) * sPerPx, start.t0 + (b - padL) * sPerPx);
+      if (b - a < 5) { if (onClick) onClick(p0.x, p0.y); return; }
+      W.set(start.t0 + (a - padL) * sPerPx, start.t0 + (b - padL) * sPerPx);
     };
     window.addEventListener('mousemove', move);
     window.addEventListener('mouseup', up);
   });
 }
+
+/** The events figure's window, stored as evWin like the from/to boxes. */
+const EVW = timeWindow((p) => {
+  if (p === null) { $('ev-win-all').click(); return; }
+  evWin = { from: p[0], to: p[1] };
+  $('ev-from').value = p[0].toFixed(1); $('ev-to').value = p[1].toFixed(1);
+  renderEvents();
+});
 
 function renderEvents() {
   const a = evResult;
@@ -10370,7 +10782,10 @@ function renderEvents() {
         ? (a.dff ? (a.dffPercent ? '%' : '\u0394F/F\u2080') : 'a.u.') : 'mV',
       title: `${a.label} — classification above, traces below · ${a.sideLabel}${winNote}`,
     });
-    if (evGeo) attachEvZoom($('cv-ev'), evGeo, lo0, hi0);
+    if (evGeo) {
+      EVW.sync(evGeo.t0, evGeo.t1, lo0, hi0);
+      attachPlotZoom($('cv-ev'), evGeo, EVW);
+    }
   } else {
     drawEventRaster($('cv-ev'), {
       events: evs, t0: 0, t1: a.durMin * 60, types: TYPES,
@@ -10478,15 +10893,14 @@ function setTab(id) {
 // ------------------------------------------------------------------ init
 function init() {
   /*
-   * A settings link is restored BEFORE the Events tab is built, so the
-   * controls are created already holding the shared values. Applying them
-   * afterwards would run the detector once on the defaults and again on the
-   * link's settings, which is slow on eight recordings and briefly shows
-   * numbers that belong to neither.
+   * A settings link is restored AFTER the Events tab is built, because the
+   * controls it writes into are created there — restored before, it found
+   * none of them and applied nothing. Nothing has been imported at page load,
+   * so this cannot trigger a run on the defaults first.
    */
-  const fromLink = location.hash.length > 1 ? decodeState(location.hash.slice(1)) : 0;
-
   eventsHost();
+  const fromLink = location.hash.length > 1 ? decodeState(location.hash.slice(1)) : 0;
+  if (fromLink) syncDetectorUI();
 
   document.querySelectorAll('.tabbar button').forEach((b) => {
     b.addEventListener('click', () => setTab(b.dataset.tab));
@@ -10509,21 +10923,14 @@ function init() {
 
   if ($('ev-params')) $('ev-params').addEventListener('click', exportParams);
   if ($('ev-params-in')) {
-    $('ev-params-in').addEventListener('click', () => $('file-params').click());
+    $('ev-params-in').addEventListener('click', importParams);
   }
   if ($('file-params')) {
     $('file-params').addEventListener('change', (e) => {
-      const f = e.target.files[0]; if (!f) return;
-      const r = new FileReader();
-      r.onload = () => {
-        let n = 0;
-        try { n = applySettings(JSON.parse(r.result)); } catch (err) { n = 0; }
-        if (!n) { $('status').textContent = `could not read ${f.name}`; return; }
-        syncDetectorUI();
-        $('status').textContent = `${f.name} loaded — ${n} settings, press Apply`;
-        markEvStale();
-      };
-      r.readAsText(f);
+      const f = e.target.files[0];
+      // Cleared so choosing the same file again still fires `change`.
+      e.target.value = '';
+      if (f) loadSettingsFile(f);
     });
   }
   if ($('copy-link')) {
@@ -11240,6 +11647,306 @@ function pmSegmentTable(peaks, segs) {
   ${pmSegmentTests(peaks, segs, metrics, recNames)}`;
 }
 
+// ---------------------------------------------------------- peak inspector
+/*
+ * One trace at a time, close up, with every measurement drawn on it.
+ *
+ * The trace is NOT re-derived here. The inspector calls the detector the
+ * analysis called, on the same row, with the same parameters, and draws the
+ * trace that call measured (`prepared`) and the metrics it returned. A second
+ * copy of the smoothing and drift removal would be free to disagree with the
+ * first, and an inspector that can disagree with what it inspects is worse
+ * than none.
+ */
+const pmi = {
+  rec: null,        // index into evRecs
+  seg: null,        // lower-case segment name
+  side: 'L',        // 'L' | 'R' | 'both'
+  sel: null,        // { ti, k }: trace index and peak index
+  win: null,        // [t0, t1] or null for the whole recording
+  cache: new Map(), forResult: null,
+};
+const PMI_STEP_SPAN = 30;   // seconds shown when stepping from the whole view
+
+const PMIW = timeWindow((p) => { pmi.win = p; pmiDraw(); });
+
+/** The recordings that can be inspected, each with the peaks it was classified into. */
+function pmiRecs() {
+  const a = evResult;
+  if (!a) return [];
+  const list = a.all
+    // a.all is built from evRecs in order, so the index is the same in both.
+    ? a.all.map((r, i) => ({ i, name: r.name, tags: r.peakTags, src: evRecs[i] }))
+    : [{ i: evRecIdx, name: a.label, tags: a.peakTags, src: evRecs[evRecIdx] }];
+  return list.filter((r) => r.tags && r.src && !r.src.error);
+}
+
+/** The recording as the analysis read it: the selected cell, current import settings. */
+function pmiInput(src) {
+  if (src.cells && src.cells.length > 1 && src.text) {
+    try {
+      return parseCSV(src.text, { ...evImportOpts(), preferCell: $('ev-cell').value });
+    } catch (e) { /* fall back to the stored parse, as runEvents does */ }
+  }
+  return src;
+}
+
+/** The selected trace(s), each with the trace it was measured on and its peaks. */
+function pmiTraces() {
+  const a = evResult;
+  if (pmi.forResult !== a) { pmi.cache = new Map(); pmi.forResult = a; }
+  const rec = pmiRecs().find((r) => r.i === pmi.rec);
+  if (!rec) return null;
+  const key = `${rec.i}|${pmi.seg}|${pmi.side}`;
+  if (pmi.cache.has(key)) return pmi.cache.get(key);
+  const inp = pmiInput(rec.src);
+  const si = inp.segNames.findIndex((s) => String(s).toLowerCase() === pmi.seg);
+  if (si < 0) return null;
+  const p = { ...DEFAULT_PARAMS, ...(a.params || {}) };
+  // Class by the node the peak became: same segment, side and frame.
+  const clsOf = new Map(rec.tags.map((g) =>
+    [`${String(g.seg).toLowerCase()}|${g.side}|${g.frame}`, g.cls]));
+  const traces = [];
+  for (const sd of (pmi.side === 'both' ? ['L', 'R'] : [pmi.side])) {
+    const x = sd === 'L' ? inp.M[si] : (inp.Mright && inp.Mright[si]);
+    if (!x) continue;
+    const bs = prominenceBursts(x, inp.t, p);
+    // The analysis skips a row whose range is under minRange; so does this.
+    const silent = normaliseTrace(x).range < p.minRange;
+    const peaks = silent ? [] : bs.filter((b) => b.metrics).map((b) => ({
+      m: b.metrics,
+      cls: clsOf.get(`${pmi.seg}|${sd.toLowerCase()}|${b.peakIndex}`) || 'singleton',
+    }));
+    traces.push({
+      side: sd, label: sd === 'L' ? 'left' : 'right',
+      colVar: sd === 'L' ? '--trace-l' : '--trace-r',
+      raw: x, y: bs.prepared || null, peaks, silent,
+    });
+  }
+  const order = [];
+  traces.forEach((tr, ti) => tr.peaks.forEach((pk, k) => order.push({ ti, k, t: pk.m.peakT })));
+  order.sort((u, v) => u.t - v.t);
+  const out = { t: inp.t, traces, order, recName: rec.name };
+  pmi.cache.set(key, out);
+  return out;
+}
+
+function pmiHTML() {
+  const recs = pmiRecs();
+  if (!recs.length) return '';
+  if (!recs.some((r) => r.i === pmi.rec)) {
+    const cur = recs.find((r) => r.i === evRecIdx);
+    pmi.rec = (cur || recs[0]).i; pmi.sel = null; pmi.win = null;
+  }
+  const rec = recs.find((r) => r.i === pmi.rec);
+  const segs = rec.src.segNames.map((s) => String(s).toLowerCase());
+  if (!segs.includes(pmi.seg)) { pmi.seg = segs.includes('t2') ? 't2' : segs[0]; pmi.sel = null; }
+  const hasR = !!rec.src.Mright;
+  if (!hasR) pmi.side = 'L';
+  const opt = (v, label, on) => `<option value="${v}"${on ? ' selected' : ''}>${label}</option>`;
+  return `<div class="card" style="margin-bottom:16px">
+    <h2>Peak inspector</h2>
+    <p class="hint">One trace close up, with what was measured drawn on it. The
+      solid line is the trace the metrics come from &mdash; smoothed, and
+      drift-removed when that is on &mdash; so the onset and offset are
+      crossings of that line, not of the faint one behind it. Click a peak, or
+      step with &#9664;/&#9654; or the arrow keys. Drag across the plot to
+      zoom, Ctrl&nbsp;+&nbsp;wheel to zoom at the cursor, Shift&nbsp;+&nbsp;drag
+      to pan, double-click for the whole recording; click the strip below to
+      jump there.</p>
+    <div class="toolbar" style="font-size:12px">
+      <label${recs.length > 1 ? '' : ' style="display:none"'}>recording
+        <select id="pmi-rec">${recs.map((r) => opt(r.i, r.name, r.i === pmi.rec)).join('')}</select></label>
+      <label>segment <select id="pmi-seg">${segs.map((s) =>
+    opt(s, s.toUpperCase(), s === pmi.seg)).join('')}</select></label>
+      <label title="One side at a time keeps the marks readable; both overlays
+left and right on one scale.">side <select id="pmi-side"${hasR ? '' : ' disabled'}>
+        ${opt('L', 'left', pmi.side === 'L')}${opt('R', 'right', pmi.side === 'R')}
+        ${opt('both', 'both', pmi.side === 'both')}</select></label>
+      <span style="width:8px"></span>
+      <button class="icon-btn" id="pmi-prev" title="Previous peak (left arrow)">&#9664; peak</button>
+      <span id="pmi-pos" style="color:var(--text-muted);min-width:96px;text-align:center"></span>
+      <button class="icon-btn" id="pmi-next" title="Next peak (right arrow)">peak &#9654;</button>
+      <span style="width:8px"></span>
+      <button class="icon-btn" id="pmi-zin" title="Zoom in (+)">+</button>
+      <button class="icon-btn" id="pmi-zout" title="Zoom out (&minus;)">&minus;</button>
+      <button class="icon-btn" id="pmi-all" title="Whole recording">whole</button>
+      <span style="flex:1"></span>
+      <button class="icon-btn" id="pmi-png">PNG</button>
+      <button class="icon-btn" id="pmi-pdf">PDF</button>
+    </div>
+    <div class="plotwrap"><canvas class="plot" id="cv-pmi" tabindex="0"
+      style="outline:none"></canvas></div>
+    <div id="pmi-readout" style="margin-top:8px"></div>
+  </div>`;
+}
+
+/** Move the selection by `dir` peaks, bringing it into view. */
+function pmiStep(dir) {
+  const D = pmiTraces();
+  if (!D || !D.order.length) return;
+  let i = pmi.sel ? D.order.findIndex((o) => o.ti === pmi.sel.ti && o.k === pmi.sel.k) : -1;
+  if (i < 0) {
+    // Nothing selected yet: start from the view, not from the recording's start.
+    const from = pmi.win ? pmi.win[0] : -Infinity;
+    i = D.order.findIndex((o) => o.t >= from);
+    if (i < 0) i = 0;
+    if (dir < 0 && i > 0) i -= 1;
+  } else {
+    i = Math.max(0, Math.min(D.order.length - 1, i + dir));
+  }
+  const o = D.order[i];
+  pmi.sel = { ti: o.ti, k: o.k };
+  const m = D.traces[o.ti].peaks[o.k].m;
+  // The window most recently ASKED for, which may not be drawn yet: steps
+  // faster than the screen redraws would otherwise each start from a stale view.
+  const full = D.t[D.t.length - 1] - D.t[0];
+  const zoomed = PMIW.t1 - PMIW.t0 < full - 1e-9;
+  const a = PMIW.t0, b = PMIW.t1;
+  const span = zoomed ? b - a : Math.min(PMI_STEP_SPAN, full);
+  // Recentre only when the peak's extent is not already comfortably in view,
+  // so stepping through a dense stretch does not shift it every keypress.
+  const margin = span * 0.1;
+  if (!zoomed || m.onT < a + margin || m.offT > b - margin) {
+    PMIW.set(m.peakT - span / 2, m.peakT + span / 2);
+  } else {
+    pmiDraw();
+  }
+}
+
+function pmiReadout(D) {
+  const host = $('pmi-readout');
+  if (!host) return;
+  const pos = $('pmi-pos');
+  const silentNote = D.traces.filter((tr) => tr.silent)
+    .map((tr) => `${tr.label} is below the minimum range and was not analysed`);
+  if (!pmi.sel || !D.traces[pmi.sel.ti] || !D.traces[pmi.sel.ti].peaks[pmi.sel.k]) {
+    if (pos) pos.textContent = `${D.order.length} peak${D.order.length === 1 ? '' : 's'}`;
+    host.innerHTML = `<div class="hint">${silentNote.length ? `${silentNote.join('; ')}. ` : ''}
+      Select a peak to see its measurements.</div>`;
+    return;
+  }
+  const tr = D.traces[pmi.sel.ti];
+  const pk = tr.peaks[pmi.sel.k];
+  const m = pk.m;
+  const i = D.order.findIndex((o) => o.ti === pmi.sel.ti && o.k === pmi.sel.k);
+  if (pos) pos.textContent = `peak ${i + 1} of ${D.order.length}`;
+  const f = (v, d = 3) => (Number.isFinite(v) ? v.toFixed(d) : '—');
+  const cell = (label, value, title = '') => `<div${title ? ` title="${title}"` : ''}
+      style="border:1px solid var(--border);border-radius:6px;padding:5px 9px;min-width:112px">
+      <div style="font-size:10.5px;color:var(--text-muted)">${label}</div>
+      <div style="font:12.5px var(--mono)">${value}</div></div>`;
+  const sw = COMPOSITION_COLOUR[pk.cls] ? swatch(pk.cls) : '';
+  host.innerHTML = `<div style="display:flex;flex-wrap:wrap;gap:6px">
+    ${cell('time (s)', f(m.peakT, 2))}
+    ${cell('side', tr.label)}
+    ${cell('class', `${sw}${pk.cls}`)}
+    ${cell('baseline', `${f(m.baseline)} ${m.baselineLocal ? 'local' : 'global'}`)}
+    ${PM_METRICS.map((met) => cell(pmLabel(met), f(met.from({ m })))).join('')}
+    ${cell('truncated', m.truncated ? 'yes' : 'no', m.truncated
+    ? 'The next event arrived before this one came back down, so its duration, decay and fall rate are not measured.'
+    : '')}
+  </div>${silentNote.length ? `<div class="hint">${silentNote.join('; ')}.</div>` : ''}`;
+}
+
+function pmiDraw() {
+  const cv = $('cv-pmi');
+  if (!cv) return;
+  const D = pmiTraces();
+  if (!D) return;
+  const muted = cssVar('--text-muted') || '#888';
+  const traces = D.traces.map((tr) => ({
+    ...tr,
+    col: cssVar(tr.colVar) || (tr.side === 'L' ? '#cc3311' : '#0077bb'),
+    peaks: tr.peaks.map((pk) => ({
+      ...pk, col: (COMPOSITION_COLOUR[pk.cls] && cssVar(COMPOSITION_COLOUR[pk.cls])) || muted,
+    })),
+  }));
+  const lo0 = D.t[0], hi0 = D.t[D.t.length - 1];
+  // A window carried over from a longer recording may not fit this one.
+  if (pmi.win && (pmi.win[1] <= lo0 || pmi.win[0] >= hi0)) pmi.win = null;
+  const win = pmi.win
+    ? [Math.max(lo0, pmi.win[0]), Math.min(hi0, pmi.win[1])] : null;
+  const a = evResult;
+  const sideText = pmi.side === 'both' ? 'both sides' : `${pmi.side === 'L' ? 'left' : 'right'} side`;
+  const geo = drawPeakInspector(cv, {
+    t: D.t, traces, win, sel: pmi.sel,
+    unit: pmSignalUnit(),
+    rawLabel: a && a.dff ? 'ΔF/F₀ before smoothing' : 'trace before smoothing',
+    title: `${D.recName} — ${String(pmi.seg).toUpperCase()}, ${sideText} · `
+      + `${D.order.length} peak${D.order.length === 1 ? '' : 's'}`,
+  });
+  if (!geo) return;
+  PMIW.sync(geo.t0, geo.t1, lo0, hi0);
+  pmiReadout(D);
+  /*
+   * Wired once per canvas, reading the layout through `G` when an event
+   * fires. This canvas is redrawn in place — stepping and zooming do not
+   * rebuild it, so it keeps focus for the arrow keys — and attaching on every
+   * draw would stack the handlers until one wheel turn zoomed five times.
+   */
+  const G = pmi.geo || (pmi.geo = {});
+  Object.assign(G, geo);
+  if (cv.dataset.wired) return;
+  cv.dataset.wired = '1';
+  attachPlotZoom(cv, G, PMIW, (x, y) => {
+    let best = null, bd = 12 * 12;
+    for (const h of G.hits) {
+      const d = (h.x - x) ** 2 + (h.y - y) ** 2;
+      if (d < bd) { bd = d; best = h; }
+    }
+    if (best) { pmi.sel = { ti: best.ti, k: best.k }; pmiDraw(); }
+  });
+  // The overview strip: click or drag to move the window there.
+  cv.addEventListener('mousedown', (e) => {
+    const r = cv.getBoundingClientRect();
+    const y = e.clientY - r.top;
+    if (e.button !== 0 || y < G.ovTop || y > G.ovBot) return;
+    e.preventDefault();
+    const { lo0: L0, hi0: H0 } = G;
+    const span = pmi.win ? G.t1 - G.t0 : Math.min(PMI_STEP_SPAN, H0 - L0);
+    const go = (cx) => {
+      const c = L0 + ((cx - r.left - G.padL) / G.plotW) * (H0 - L0);
+      PMIW.set(c - span / 2, c + span / 2);
+    };
+    go(e.clientX);
+    const move = (ev) => go(ev.clientX);
+    const up = () => {
+      window.removeEventListener('mousemove', move);
+      window.removeEventListener('mouseup', up);
+    };
+    window.addEventListener('mousemove', move);
+    window.addEventListener('mouseup', up);
+  });
+}
+
+function pmiWire() {
+  if (!$('cv-pmi')) return;
+  $('pmi-rec').addEventListener('change', (e) => {
+    // A different recording has its own length, so the window starts over.
+    pmi.rec = Number(e.target.value); pmi.sel = null; pmi.win = null;
+    renderPeakMetrics();
+  });
+  // Segment and side keep the window: the same moment in a neighbouring
+  // segment, or on the other side, is usually the next thing to look at.
+  $('pmi-seg').addEventListener('change', (e) => { pmi.seg = e.target.value; pmi.sel = null; pmiDraw(); });
+  $('pmi-side').addEventListener('change', (e) => { pmi.side = e.target.value; pmi.sel = null; pmiDraw(); });
+  $('pmi-prev').addEventListener('click', () => pmiStep(-1));
+  $('pmi-next').addEventListener('click', () => pmiStep(1));
+  $('pmi-zin').addEventListener('click', () => PMIW.zoom(0.5));
+  $('pmi-zout').addEventListener('click', () => PMIW.zoom(2));
+  $('pmi-all').addEventListener('click', () => PMIW.whole());
+  $('cv-pmi').addEventListener('keydown', (e) => {
+    const act = { ArrowLeft: () => pmiStep(-1), ArrowRight: () => pmiStep(1),
+      '+': () => PMIW.zoom(0.5), '=': () => PMIW.zoom(0.5), '-': () => PMIW.zoom(2) }[e.key];
+    if (act) { e.preventDefault(); act(); }
+  });
+  $('pmi-png').addEventListener('click',
+    () => exportFigure('png', { canvas: $('cv-pmi'), name: 'peak_inspector' }));
+  $('pmi-pdf').addEventListener('click',
+    () => exportFigure('pdf', { name: 'peak_inspector', sheets: [['cv-pmi']] }));
+}
+
 function renderPeakMetrics() {
   const host = $('peakmet-host');
   if (!host) return;
@@ -11333,7 +12040,7 @@ function renderPeakMetrics() {
   w && w.exact ? '<span style="color:var(--text-muted)" title="exact">*</span>' : ''}</td></tr>`;
   }).join('');
 
-  host.innerHTML = `<div class="card">
+  host.innerHTML = `${pmiHTML()}<div class="card">
     <h2>Peak metrics</h2>
     <p class="hint">Measurements of the individual peaks that the event
       detection found, grouped by the component each peak belongs to. Because
@@ -11485,6 +12192,8 @@ question is how a property varies along the animal.">sheet
   // exporting a figure with no tables behind it.
   pmDrawTables();
   pmWire(peaks, classes, segs);
+  pmiWire();
+  pmiDraw();
 }
 
 /** The by-segment sheet. */
@@ -11676,7 +12385,7 @@ function pmExportCSV(peaks) {
   $('status').textContent = `exported ${peaks.length} measured peaks`;
 }
 
-const DOC_SOURCE = {"parseCSV":{"file":"events.mjs","code":"/**\n * `fps` supplies a time base for files that carry no time column — the ImageJ\n * multi-ROI exports are one row per frame and nothing else. `dff` converts raw\n * intensity to a bleaching-corrected dF/F0 on the way in.\n */\nexport function parseCSV(text, { preferCell = null, fps = null, dff = false,\n  dffWindowS = 60, dffPct = 10, dffPercent = false } = {}) {\n  const lines = text.split(/\\r?\\n/).filter((l) => l.trim() && !l.trim().startsWith('#'));\n  if (!lines.length) throw new Error('no data rows');\n  const head = lines[0].split(',').map((s) => s.trim());\n  const rows = lines.slice(1).map((l) => l.split(','));\n\n  let tIdx = head.findIndex((h) => /^(time_s|time|t|sec|seconds|frame)$/i.test(h));\n  const isFrameCol = tIdx >= 0 && /^frame$/i.test(head[tIdx]);\n  let t;\n  if (tIdx < 0) {\n    if (!fps || !(fps > 0)) {\n      throw new Error('no time column — give a frame rate, or add a column named time_s');\n    }\n    t = Float64Array.from(rows, (_, i) => i / fps);\n  } else if (isFrameCol && fps > 0) {\n    t = Float64Array.from(rows, (r) => Number(r[tIdx]) / fps);\n  } else {\n    t = Float64Array.from(rows.map((r) => Number(r[tIdx])));\n  }\n  if (tIdx < 0) tIdx = -1;\n\n  const segCol = head.findIndex((h) => /^(segment|seg|neuromere|roi)$/i.test(h));\n  const valCol = head.findIndex((h) => /^(value|dff|signal|intensity|f)$/i.test(h));\n  const sideCol = head.findIndex((h) => /^(side|hemisphere|lr)$/i.test(h));\n\n  // ---- long format ----\n  if (segCol >= 0 && valCol >= 0) {\n    const times = [...new Set(rows.map((r) => Number(r[tIdx])))].sort((a, b) => a - b);\n    const tIndex = new Map(times.map((v, i) => [v, i]));\n    const bySeg = new Map();\n    for (const r of rows) {\n      const side = sideCol >= 0 ? r[sideCol].trim() : 'L';\n      const k = `${r[segCol].trim()}|${side}`;\n      if (!bySeg.has(k)) bySeg.set(k, new Float64Array(times.length));\n      bySeg.get(k)[tIndex.get(Number(r[tIdx]))] = Number(r[valCol]);\n    }\n    return buildSides([...bySeg.keys()].map((k) => ({ key: k, data: bySeg.get(k) })),\n      Float64Array.from(times), preferCell);\n  }\n\n  // ---- wide ----\n  const cols = head.map((h, i) => ({ h, i })).filter((c) => c.i !== tIdx);\n  const dtS = t.length > 1 ? (t[t.length - 1] - t[0]) / (t.length - 1) : 1;\n  const win = Math.max(9, Math.round(dffWindowS / Math.max(dtS, 1e-9)));\n  const series = cols.map((c) => {\n    const raw = Float64Array.from(rows.map((r) => Number(r[c.i])));\n    return {\n      key: c.h,\n      /*\n       * Scaled to PERCENT at the point of conversion, not on the way to a\n       * label.\n       *\n       * Everything downstream — detection, metrics, tables, exports — then\n       * carries one unit, and a number read off the figure is the number in\n       * the CSV. Converting for display only would leave an amplitude of 0.4\n       * in a table under an axis reading 40%, which is the kind of mismatch\n       * that survives into a manuscript.\n       *\n       * Detection is unaffected: the prominence threshold is a multiple of\n       * the trace's own SD, so it scales with the data. `minRange` is the one\n       * absolute threshold, and the UI rescales it alongside this.\n       */\n      data: dff\n        ? (dffPercent\n          ? rollingDFF(raw, { winSamples: win, pct: dffPct }).map((v) => v * 100)\n          : rollingDFF(raw, { winSamples: win, pct: dffPct }))\n        : raw,\n      raw,\n      bleach: bleachFraction(raw),\n    };\n  });\n  const out = buildSides(series, t, preferCell);\n  out.dff = !!dff;\n  out.dffPercent = !!(dff && dffPercent);\n  out.bleach = series.map((s) => s.bleach).filter(Number.isFinite);\n  return out;\n}\n\n/** Split named series into anterior-first left/right matrices. */"},"rollingDFF":{"file":"events.mjs","code":"/**\n * Rolling-baseline dF/F0.\n *\n * A raw GCaMP intensity trace bleaches — these recordings lose between 5% and\n * 37.5% of their baseline over the run — so a single F0 taken over the whole\n * trace makes early bursts look large and late ones look small, and a detector\n * with one threshold then finds bursts only at the start. The baseline is\n * therefore tracked locally: F0(i) is a low percentile of a window centred on\n * i, which follows the bleaching without following the bursts, as long as the\n * window is several cycles long.\n */\nexport function rollingDFF(x, { winSamples = 300, pct = 10 } = {}) {\n  const n = x.length, half = Math.max(1, Math.round(winSamples / 2));\n  // The baseline is evaluated on a coarse grid and interpolated rather than\n  // sorted afresh at every sample. Bleaching is smooth on the scale of the\n  // window, so the grid loses nothing, and a per-sample sort is ~10x the work\n  // for six 3000-frame recordings — enough to stall the page on import.\n  const stride = Math.max(1, Math.round(half / 5));\n  const gi = [], gv = [];\n  const buf = new Float64Array(Math.min(n, half * 2 + 1));\n  for (let i = 0; i < n; i += stride) {\n    const a = Math.max(0, i - half), b = Math.min(n, i + half + 1), m = b - a;\n    for (let j = 0; j < m; j++) buf[j] = x[a + j];\n    gi.push(i); gv.push(evPercentile(buf.subarray(0, m), pct));\n  }\n  if (gi[gi.length - 1] !== n - 1) {\n    const a = Math.max(0, n - 1 - half), m = n - a;\n    for (let j = 0; j < m; j++) buf[j] = x[a + j];\n    gi.push(n - 1); gv.push(evPercentile(buf.subarray(0, m), pct));\n  }\n  const out = new Float64Array(n);\n  let k = 0;\n  for (let i = 0; i < n; i++) {\n    while (k + 1 < gi.length - 1 && gi[k + 1] < i) k++;\n    const i0 = gi[k], i1 = gi[k + 1] ?? i0;\n    const f = i1 > i0 ? (i - i0) / (i1 - i0) : 0;\n    const f0 = gv[k] + (( gv[k + 1] ?? gv[k]) - gv[k]) * Math.max(0, Math.min(1, f));\n    out[i] = (x[i] - f0) / Math.max(Math.abs(f0), 1e-9);\n  }\n  return out;\n}\n\n/** Fractional loss of baseline from the first tenth of the trace to the last. */"},"smoothingSamples":{"file":"peakmetrics.mjs","code":"/**\n * Smoothing width in SAMPLES, from a setting and its unit.\n *\n * `relative` is the page's original convention, where the width is a\n * thousandth of the recording length. It keeps a figure looking the same\n * whatever the recording, which is useful for a quick look and wrong for\n * measurement: the same setting smooths a 4,000-frame recording five times\n * harder than an 800-frame one, so amplitudes and durations pooled across\n * recordings of different lengths are not comparable.\n *\n * `frames` and `seconds` are absolute and are what a methods section can\n * state. Measurement work should use one of those.\n */\nexport function smoothingSamples(sigma, unit, { n, fps }) {\n  if (unit === 'frames') return sigma;\n  if (unit === 'seconds') return sigma * (fps || 1);\n  return (sigma / 1000) * n;\n}\n\n/**\n * Per-peak metrics, after the lab's peak-picking GUI.\n *\n * Baseline is the 2nd percentile of the WHOLE trace, not a local window. In a\n * recording with closely spaced events there is no quiet neighbourhood to\n * measure a local baseline in — the inter-peak intervals are short and higher\n * percentiles are contaminated by the tails of neighbouring peaks — so a low\n * global percentile is the robust choice.\n *\n * Onset and offset are the 30% crossings either side of the maximum. The\n * offset search stops at the minimum between this peak and the next: if the\n * signal has not come back down to 30% by then, the following event is already\n * rising and the decay has been cut short. Such a peak keeps its amplitude,\n * which is still sound, but is flagged `truncated` and must be left out of\n * duration statistics — a truncated duration is not a short event, it is an\n * unmeasured one.\n *\n * @param y      the trace metrics are measured on (smoothed, drift-removed)\n * @param peaks  frame indices of the maxima, ascending\n * @param t      time per frame, seconds\n */"},"gaussianFilter1d":{"file":"prominence.mjs","code":"/**\n * scipy.ndimage.gaussian_filter1d, mode 'reflect', truncate 4.0.\n *\n * 'reflect' here is scipy's (d c b a | a b c d | d c b a) — the edge sample is\n * repeated. That is NOT the same as numpy's 'reflect' padding, and getting it\n * wrong shifts the first and last few peaks.\n */\nexport function gaussianFilter1d(x, sigma, truncate = 4.0) {\n  const n = x.length;\n  const out = new Float64Array(n);\n  if (!(sigma > 0) || n === 0) { out.set(x); return out; }\n  const radius = Math.floor(truncate * sigma + 0.5);\n  if (radius < 1) { out.set(x); return out; }\n  const k = new Float64Array(2 * radius + 1);\n  let sum = 0;\n  for (let i = -radius; i <= radius; i++) {\n    const v = Math.exp(-0.5 * (i * i) / (sigma * sigma));\n    k[i + radius] = v; sum += v;\n  }\n  for (let i = 0; i < k.length; i++) k[i] /= sum;\n  const at = (i) => {\n    // scipy 'reflect': index -1 maps to 0, -2 to 1, n to n-1, n+1 to n-2\n    let j = i;\n    if (j < 0) j = -j - 1;\n    if (j >= n) j = 2 * n - j - 1;\n    return x[Math.max(0, Math.min(n - 1, j))];\n  };\n  for (let i = 0; i < n; i++) {\n    let acc = 0;\n    for (let d = -radius; d <= radius; d++) acc += k[d + radius] * at(i + d);\n    out[i] = acc;\n  }\n  return out;\n}\n\n/**\n * scipy.signal._peak_finding_utils._local_maxima_1d.\n *\n * A plateau of equal samples flanked by strictly smaller ones counts once, at\n * its midpoint rounded down. The first and last samples can never be maxima,\n * which is why the loop runs over 1 .. n-2.\n */"},"removeDrift":{"file":"peakmetrics.mjs","code":"export function removeDrift(y, opts) {\n  const z = alsBaseline(y, opts);\n  const out = new Float64Array(y.length);\n  for (let i = 0; i < y.length; i++) out[i] = y[i] - z[i];\n  return out;\n}\n\n/**\n * Smoothing width in SAMPLES, from a setting and its unit.\n *\n * `relative` is the page's original convention, where the width is a\n * thousandth of the recording length. It keeps a figure looking the same\n * whatever the recording, which is useful for a quick look and wrong for\n * measurement: the same setting smooths a 4,000-frame recording five times\n * harder than an 800-frame one, so amplitudes and durations pooled across\n * recordings of different lengths are not comparable.\n *\n * `frames` and `seconds` are absolute and are what a methods section can\n * state. Measurement work should use one of those.\n */"},"alsBaseline":{"file":"peakmetrics.mjs","code":"/**\n * Asymmetric Least Squares baseline (Eilers & Boelens).\n *\n * A flexible curve is fitted to the trace and residuals are reweighted so that\n * points ABOVE the curve — the calcium transients — are almost ignored, while\n * points below it pull the curve down. After a few iterations the curve traces\n * the drifting resting level and passes under the events rather than through\n * them.\n *\n * `lam` sets stiffness and `p` the asymmetry. The defaults are the lab's:\n * 1e5 and 0.01, ten iterations.\n */\nexport function alsBaseline(y, { lam = 1e5, p = 0.01, iters = 10 } = {}) {\n  const n = y.length;\n  const w = new Float64Array(n).fill(1);\n  let z = Float64Array.from(y);\n  for (let k = 0; k < iters; k++) {\n    z = solvePenta(w, lam, y);\n    for (let i = 0; i < n; i++) w[i] = y[i] > z[i] ? p : 1 - p;\n  }\n  return z;\n}\n\n/** Trace with ALS drift removed; returns a copy, never the input. */"},"madSigma":{"file":"prominence.mjs","code":"/**\n * Robust sigma from the median absolute deviation.\n *\n * 1.4826 * MAD equals the standard deviation for Gaussian noise, so this is\n * the SAME quantity as `std` on a trace that holds nothing but noise, and a\n * threshold written as \"0.5 sigma\" means the same thing either way. The\n * difference appears only where the trace holds EVENTS: they enter the SD in\n * full and barely move the median, so SD measures noise-plus-signal while this\n * measures noise.\n *\n * That matters for a detection threshold, because a threshold set from SD\n * rises in exactly the traces that are most active — a busy trace raises its\n * own bar, and its smaller transients are judged against a limit its larger\n * ones created.\n */\nexport function madSigma(x) {\n  const n = x.length;\n  if (!n) return 0;\n  const med = (arr) => {\n    const v = Float64Array.from(arr).sort();\n    return v.length % 2 ? v[(v.length - 1) / 2]\n      : (v[v.length / 2 - 1] + v[v.length / 2]) / 2;\n  };\n  const m = med(x);\n  const dev = new Float64Array(n);\n  for (let i = 0; i < n; i++) dev[i] = Math.abs(x[i] - m);\n  return 1.4826 * med(dev);\n}\n\n/**\n * @param noise 'sd' reproduces the lab's Python exactly; 'mad' uses the\n *        robust estimator above. 'sd' is the default so parity is never lost\n *        by accident.\n */"},"prominenceForSensitivity":{"file":"prominence.mjs","code":"/**\n * @param noise 'sd' reproduces the lab's Python exactly; 'mad' uses the\n *        robust estimator above. 'sd' is the default so parity is never lost\n *        by accident.\n */\nexport function prominenceForSensitivity(x, sensitivity, noise = 'sd') {\n  let mx = 0;\n  for (let i = 0; i < x.length; i++) { const a = Math.abs(x[i]); if (a > mx) mx = a; }\n  if (mx <= 1.1) return sensitivity / 100;\n  const sigma = noise === 'mad' ? madSigma(x) : std(x);\n  return sigma * (sensitivity / 20);\n}\n\n/**\n * The lab's sigma convention, from data_processing_V2.apply_gaussian_filter:\n *\n *   sigma_points = (sigma_value / 1000) * data_length\n *\n * Worth knowing: the smoothing therefore scales with RECORDING LENGTH. The\n * same σ setting smooths a 10-minute recording twice as hard as a 5-minute\n * one, so peak counts from runs of different duration are not directly\n * comparable unless σ was adjusted. Reproduced as-is, because matching the\n * existing analysis is the point; `sigmaSamples` below is the escape hatch.\n */"},"findPeaks":{"file":"prominence.mjs","code":"export function findPeaks(x, { prominence = null, wlen = null } = {}) {\n  const cand = localMaxima1d(x);\n  if (prominence === null) return { peaks: cand, prominences: null };\n  const { prominences, leftBases, rightBases } = peakProminences(x, cand, wlen);\n  const peaks = [], proms = [], lb = [], rb = [];\n  for (let i = 0; i < cand.length; i++) {\n    if (prominences[i] >= prominence) {\n      peaks.push(cand[i]); proms.push(prominences[i]);\n      lb.push(leftBases[i]); rb.push(rightBases[i]);\n    }\n  }\n  return { peaks, prominences: proms, leftBases: lb, rightBases: rb };\n}\n\n/**\n * The lab's own sensitivity rule, from signal_viewer_V2.find_peaks:\n *\n *   is_normalized = max(abs(data)) <= 1.1\n *   prominence    = sensitivity/100            if normalised\n *                 = std(data) * sensitivity/20 otherwise\n *\n * Note it is derived from the PROCESSED trace — after smoothing — so the\n * Gaussian has to be applied first or the threshold is taken from a noisier\n * signal and too few peaks survive.\n */\n/**\n * Robust sigma from the median absolute deviation.\n *\n * 1.4826 * MAD equals the standard deviation for Gaussian noise, so this is\n * the SAME quantity as `std` on a trace that holds nothing but noise, and a\n * threshold written as \"0.5 sigma\" means the same thing either way. The\n * difference appears only where the trace holds EVENTS: they enter the SD in\n * full and barely move the median, so SD measures noise-plus-signal while this\n * measures noise.\n *\n * That matters for a detection threshold, because a threshold set from SD\n * rises in exactly the traces that are most active — a busy trace raises its\n * own bar, and its smaller transients are judged against a limit its larger\n * ones created.\n */"},"prominenceBursts":{"file":"events.mjs","code":"/**\n * Bursts from the prominence detector, in the shape the chainer expects.\n *\n * The Python pipeline's own smoothing is applied first, because its threshold\n * is derived from the standard deviation of the SMOOTHED trace — taking it\n * from the raw one gives a larger threshold and too few peaks. Boundaries come\n * from the conservative-hybrid rules so that an event has an honest extent in\n * the lanes; the chainer only reads onsets, so they do not affect detection.\n *\n * `peak` is reported on the trace's own normalised scale rather than in raw\n * units, so that it means the same thing as the threshold detector's `peak`\n * everywhere downstream.\n */\nexport function prominenceBursts(x, t, p = DEFAULT_PARAMS) {\n  const dt = (t && t.length > 1) ? (t[1] - t[0]) : 0.2;\n  const fps = dt > 0 ? 1 / dt : 5;\n  const w = p.gaussOn && p.gaussSigma > 0\n    ? smoothingSamples(p.gaussSigma, p.sigmaUnit || 'relative', { n: x.length, fps })\n    : 0;\n  let y = w > 0 ? gaussianFilter1d(x, w) : Float64Array.from(x);\n  if (p.alsOn) {\n    y = removeDrift(y, { lam: p.alsLam, p: p.alsP, iters: p.alsIters });\n  }\n  const prom = prominenceForSensitivity(y, p.sensitivity, p.noiseEst);\n  const { peaks } = findPeaks(y, { prominence: prom });\n  if (!peaks.length) return [];\n  const nb = peakBoundaries(y, peaks);\n  const nrm = normaliseTrace(x);\n  /*\n   * Measured on the SAME trace the peaks were found on. Measuring on a\n   * differently preprocessed copy would report an amplitude for a maximum that\n   * is not a maximum there, and the two would drift apart silently.\n   */\n  const mets = peakMetrics(y, peaks, t, { baselineMode: p.baselineMode });\n  const out = [];\n  for (let i = 0; i < peaks.length; i++) {\n    const b = nb[i];\n    const on = t[Math.min(b.on, t.length - 1)];\n    const off = t[Math.min(Math.max(b.off, b.peak), t.length - 1)];\n    out.push({\n      on, off: off > on ? off : on + (t[1] - t[0] || 0.2),\n      peak: nrm.y[b.peak], peakT: t[b.peak],\n      peakIndex: b.peak, prominence: prom,\n      metrics: mets[i],\n    });\n  }\n  /*\n   * The prepared trace and the threshold that was applied to it, carried on\n   * the returned list.\n   *\n   * The weak-peak rescue has to ask \"is there a maximum here that just missed\n   * the cut\", and it must ask it of the SAME smoothed, drift-removed trace the\n   * detector used — re-deriving it elsewhere would mean comparing against a\n   * threshold computed from a slightly different signal, and the rescue would\n   * sometimes contradict the detection it is meant to extend. Attached to the\n   * array rather than returned separately so every existing caller is\n   * untouched.\n   */\n  out.prepared = y;\n  out.promThreshold = prom;\n  return out;\n}\n\n/** Least-squares fit of ys on xs, with the R² that says whether it means much. */"},"peakBoundaries":{"file":"prominence.mjs","code":"/**\n * Peak boundaries, after peak_analysis.find_peak_boundaries_conservative_hybrid.\n *\n * The network builder links on peak times and never looks at these, so they do\n * not affect which events are detected or how they chain. They exist so an\n * event drawn in the lanes has an honest extent instead of a nominal one, and\n * so durations can be exported.\n *\n * Onset: walk back to the first sample at or below 10% of the way from a local\n * baseline (20th percentile of +/-15 samples) to the peak, capped at twice the\n * estimated half-width.\n *\n * Offset: the local minimum ahead, within the smaller of a fixed cap and 60%\n * of the distance to the next peak — and then the rule that does the real\n * work: if that minimum lies BELOW the onset value, use instead the first\n * sample that falls back to the onset value. Without it an offset slides down\n * a decaying baseline and swallows the gap to the next event.\n */\nexport function peakBoundaries(y, peaks, { deltaTFactor = 1.0 } = {}) {\n  const n = y.length;\n  const pct = (arr, q) => {\n    const a = Float64Array.from(arr).sort();\n    if (!a.length) return NaN;\n    const p = (q / 100) * (a.length - 1);\n    const lo = Math.floor(p), hi = Math.ceil(p);\n    return lo === hi ? a[lo] : a[lo] + (a[hi] - a[lo]) * (p - lo);\n  };\n  const estWidth = (i) => {\n    const base = pct(y.slice(Math.max(0, i - 20), Math.min(n, i + 20)), 10);\n    const amp = y[i] - base;\n    if (!(amp > 0)) return 20;\n    const half = base + amp * 0.5;\n    let lw = 0, rw = 0;\n    for (let j = i - 1; j > Math.max(0, i - 50); j--) if (y[j] <= half) { lw = i - j; break; }\n    for (let j = i + 1; j < Math.min(n, i + 50); j++) if (y[j] <= half) { rw = j - i; break; }\n    return Math.min(Math.max(lw, rw, 10), 50);\n  };\n  const maxOn = Math.max(10, Math.round(30 * deltaTFactor));\n  const maxOff = Math.max(15, Math.round(50 * deltaTFactor));\n  const out = [];\n  for (let p = 0; p < peaks.length; p++) {\n    const i = peaks[p];\n    const w = estWidth(i);\n    const searchOn = Math.min(maxOn, w * 2);\n    const localBase = pct(y.slice(Math.max(0, i - 15), Math.min(n, i + 15)), 20);\n    const thr = localBase + 0.1 * (y[i] - localBase);\n    let on = i;\n    for (let j = i - 1; j > Math.max(0, i - searchOn); j--) if (y[j] <= thr) { on = j; break; }\n    if (on === i) on = Math.max(0, i - w);\n    const onVal = y[on];\n\n    const next = p + 1 < peaks.length ? peaks[p + 1] : null;\n    let searchOff = next !== null\n      ? Math.min(maxOff, Math.floor(0.6 * (next - i)), 100)\n      : Math.min(maxOff, w * 3, 80);\n    searchOff = Math.max(searchOff, 10);\n    const end = Math.min(n, i + searchOff);\n    let off = Math.min(n - 1, i + 1), minV = Infinity;\n    for (let j = i + 1; j < end; j++) if (y[j] < minV) { minV = y[j]; off = j; }\n    if (minV < onVal) {\n      for (let j = i + 1; j < end; j++) if (y[j] <= onVal) { off = j; break; }\n    }\n    out.push({ peak: i, on, off });\n  }\n  return out;\n}"},"peakMetrics":{"file":"peakmetrics.mjs","code":"/**\n * Per-peak metrics, after the lab's peak-picking GUI.\n *\n * Baseline is the 2nd percentile of the WHOLE trace, not a local window. In a\n * recording with closely spaced events there is no quiet neighbourhood to\n * measure a local baseline in — the inter-peak intervals are short and higher\n * percentiles are contaminated by the tails of neighbouring peaks — so a low\n * global percentile is the robust choice.\n *\n * Onset and offset are the 30% crossings either side of the maximum. The\n * offset search stops at the minimum between this peak and the next: if the\n * signal has not come back down to 30% by then, the following event is already\n * rising and the decay has been cut short. Such a peak keeps its amplitude,\n * which is still sound, but is flagged `truncated` and must be left out of\n * duration statistics — a truncated duration is not a short event, it is an\n * unmeasured one.\n *\n * @param y      the trace metrics are measured on (smoothed, drift-removed)\n * @param peaks  frame indices of the maxima, ascending\n * @param t      time per frame, seconds\n */\nexport function peakMetrics(y, peaks, t, {\n  threshold = 0.30, baselinePct = 2,\n  baselineMode = 'global', localWinS = 0.4, localPct = 25,\n} = {}) {\n  const n = y.length;\n  const base = percentile(y, baselinePct);\n  const dt = (t && t.length > 1) ? (t[1] - t[0]) : 0.2;\n  /*\n   * LOCAL baseline: the foot this event rose from, not the floor of the\n   * recording.\n   *\n   * Taken as a low percentile of a short window centred on the trough before\n   * the peak, never the single lowest sample — one sample is an estimate of\n   * the noise, not of a level, and using it would make every amplitude a\n   * little too large by exactly one noise excursion.\n   *\n   * The trough is used rather than the onset because the onset is defined as\n   * a fraction of the amplitude, and the amplitude is what this is being\n   * measured for: anchoring one to the other would close the definition on\n   * itself. The trough is fixed by the trace alone, so the chain runs\n   * trough -> baseline -> amplitude -> threshold -> onset and never loops.\n   */\n  const halfW = Math.max(2, Math.round((localWinS / 2) / Math.max(dt, 1e-9)));\n  const localBase = (trough) => {\n    const a = Math.max(0, trough - halfW), b = Math.min(n, trough + halfW + 1);\n    return percentile(Float64Array.prototype.slice.call(y, a, b), localPct);\n  };\n  const at = (i) => (t && t[i] !== undefined ? t[i] : i * dt);\n  const out = [];\n  for (let k = 0; k < peaks.length; k++) {\n    const i = peaks[k];\n\n    // The trough between this peak and its neighbours bounds both searches.\n    let loBound = 0;\n    if (k > 0) {\n      let m = peaks[k - 1], mv = Infinity;\n      for (let j = peaks[k - 1]; j <= i; j++) if (y[j] < mv) { mv = y[j]; m = j; }\n      loBound = m;\n    }\n    /*\n     * The first peak has no preceding trough, so there is no foot to measure\n     * and it keeps the global baseline. Flagged rather than fudged: one peak\n     * per trace measured by a different rule is worth being able to find.\n     */\n    const localHere = baselineMode === 'local' && k > 0;\n    const myBase = localHere ? localBase(loBound) : base;\n    const amp = y[i] - myBase;\n    const thr = myBase + threshold * amp;\n    let hiBound = n - 1;\n    if (k < peaks.length - 1) {\n      let m = i, mv = Infinity;\n      for (let j = i; j <= peaks[k + 1]; j++) if (y[j] < mv) { mv = y[j]; m = j; }\n      hiBound = m;\n    }\n\n    let on = loBound, onFound = false;\n    for (let j = i - 1; j >= loBound; j--) {\n      if (y[j] <= thr) { on = j; onFound = true; break; }\n    }\n    let off = hiBound, truncated = true;\n    for (let j = i + 1; j <= hiBound; j++) {\n      if (y[j] <= thr) { off = j; truncated = false; break; }\n    }\n\n    out.push({\n      peakIndex: i,\n      peakT: at(i),\n      baseline: myBase,\n      baselineLocal: localHere,\n      amplitude: amp,\n      /*\n       * The part of the amplitude the measured times actually cover.\n       *\n       * Onset and offset are the `threshold` crossings, so a rise time spans\n       * 30→100% of the climb while `amplitude` spans 0→100%. A rate built\n       * from the two as they stand divides a height by the time taken to\n       * cover only part of it, and comes out about 1.43x steeper than any\n       * slope on the trace. This is that height restricted to the interval\n       * that was timed, so a rate made from it is a mean slope over exactly\n       * the stretch it was measured on.\n       *\n       * Derived from `threshold` rather than written as 0.7, so that if the\n       * crossing fraction ever moves the rates follow it instead of silently\n       * keeping a constant that no longer matches.\n       */\n      ampTraversed: amp * (1 - threshold),\n      value: y[i],\n      onIndex: on, offIndex: off,\n      onT: at(on), offT: at(off),\n      // Null rather than a number when the event was cut short, so a truncated\n      // peak cannot be averaged in by a caller that forgot to check the flag.\n      duration: truncated ? null : at(off) - at(on),\n      riseTime: onFound ? at(i) - at(on) : null,\n      decayTime: truncated ? null : at(off) - at(i),\n      truncated,\n      // Gaps to the neighbouring maxima; the first and last have only one.\n      prevInterval: k > 0 ? at(i) - at(peaks[k - 1]) : null,\n      nextInterval: k < peaks.length - 1 ? at(peaks[k + 1]) - at(i) : null,\n    });\n  }\n  return out;\n}\n\n/**\n * The full measurement pipeline for one trace.\n *\n * Detection is NOT done here. The peaks are handed in, because they are the\n * same peaks that built the components — measuring a different set would make\n * \"the anterior burst's peaks\" meaningless.\n */"},"buildActivityNetwork":{"file":"netbuilder.mjs","code":"/**\n * Build the activity graph from a peak table.\n *\n * @param peaks  [{peak_time, intensity, signal_name, frame_index, side}]\n * @returns { nodes, edges, order, components }\n */\nexport function buildActivityNetwork(peaks, { propTol = 0.5, symTol = 0.5 } = {}) {\n  const nodes = peaks.map((p, i) => ({\n    id: i,\n    t: Number(p.peak_time),\n    side: (p.side || sideFromSignal(p.signal_name) || '').toLowerCase(),\n    frame: Number(p.frame_index),\n    intensity: Number(p.intensity),\n    signal: p.signal_name,\n    seg: segFromSignal(p.signal_name),\n    // Carried through untouched so a measurement can be traced back to the\n    // component it belongs to. The graph never reads it.\n    metrics: p.metrics || null,\n  })).filter((n) => n.seg && (n.side === 'l' || n.side === 'r'));\n\n  // Insertion order, which decides component numbering. Cleanup mutates it.\n  let order = nodes.map((n) => n.id);\n  const byId = new Map(nodes.map((n) => [n.id, n]));\n  const edges = new Map();                    // \"u>v\" -> {u, v, type, dt}\n  const key = (u, v) => `${u}>${v}`;\n  const addEdge = (u, v, type, dt) => { edges.set(key(u, v), { u, v, type, dt }); };\n\n  /*\n   * Stable sort by peak time. pandas' sort_values is stable, so equal times\n   * keep file order, and the nested loops below then visit pairs in that\n   * order — which is what breaks ties among concurrent candidates.\n   */\n  const sorted = nodes.slice().sort((a, b) => (a.t - b.t) || (a.id - b.id));\n\n  // ---- propagation and concurrent links, same side, adjacent segments ----\n  const cand = [];\n  for (const a of sorted) {\n    for (const b of sorted) {\n      if (a.id === b.id || a.side !== b.side) continue;\n      if (Math.abs(segPosition(a.seg) - segPosition(b.seg)) !== 1) continue;\n      const dt = b.t - a.t;\n      const df = Math.abs(b.frame - a.frame);\n      if (Math.abs(dt) <= EPS) {\n        cand.push({ u: a.id, v: b.id, dt: 0, df, type: 'concurrent',\n          fwd: segPosition(a.seg) < segPosition(b.seg) });\n      } else if (dt > 0 && dt <= propTol + TOL_EPS) {\n        cand.push({ u: a.id, v: b.id, dt, df, type: 'propagation',\n          fwd: segPosition(a.seg) < segPosition(b.seg) });\n      }\n    }\n  }\n  // Stable sort by (|dt|, frame distance), ties keeping the order above.\n  cand.forEach((c, i) => { c._i = i; });\n  cand.sort((x, y) => (Math.abs(x.dt) - Math.abs(y.dt)) || (x.df - y.df) || (x._i - y._i));\n\n  /*\n   * At most one link per direction per node. `fwd` means the target sits\n   * further POSTERIOR than the source — it is a bucket for the constraint,\n   * not a claim about the direction of travel.\n   */\n  const fwdLink = new Map(), bwdLink = new Map();\n  for (const c of cand) {\n    if (c.fwd) {\n      if (fwdLink.has(c.u) || bwdLink.has(c.v)) continue;\n      fwdLink.set(c.u, c.v); bwdLink.set(c.v, c.u);\n    } else {\n      if (bwdLink.has(c.u) || fwdLink.has(c.v)) continue;\n      bwdLink.set(c.u, c.v); fwdLink.set(c.v, c.u);\n    }\n    addEdge(c.u, c.v, c.type, c.dt);\n  }\n\n  // ---- symmetry links: same segment, opposite sides, bidirectional ----\n  const addSymmetry = (list) => {\n    for (const a of list) {\n      for (const b of list) {\n        if (a.id === b.id || a.side === b.side || a.seg !== b.seg) continue;\n        const dt = Math.abs(b.t - a.t);\n        if (dt <= symTol + TOL_EPS) { addEdge(a.id, b.id, 'symmetry', dt); addEdge(b.id, a.id, 'symmetry', dt); }\n      }\n    }\n  };\n  addSymmetry(nodes);\n\n  // ---- duplicate cleanup, to a fixed point ----\n  cleanupDuplicates({ byId, order, edges, addEdge, key, propTol, symTol });\n\n  return { nodes: byId, order, edges, components: weakComponents(order, edges) };\n}\n\n/**\n * Remove components that hold two peaks of the same (segment, side).\n *\n * The earliest frame is kept; the rest are taken out, the links their removal\n * broke are repaired, and the removed peaks are rebuilt into components of\n * their own. Repeated until a pass finds nothing. Without this, two waves\n * overlapping in time merge into one component and the classifier sees a\n * single event with a contradictory direction.\n */"},"classifyComponents":{"file":"netbuilder.mjs","code":"/**\n * Classify every component, after analysis_window.analyze_component_flows_enhanced.\n *\n * The shape of it: a component is \"forward\" or \"backward\" only if its extreme\n * segments match a whole-animal pattern AND the propagation edges agree on a\n * direction AND they outnumber the concurrent ones AND it lasts over a second.\n * A component that matches the segment pattern but fails any of the other\n * three is a FULL BURST — that is the rule that makes full_burst mean\n * \"whole-animal extent without propagation\" rather than \"long event\".\n * Anything that fails the segment pattern is judged regionally instead,\n * against a4, giving the anterior and posterior classes.\n */\nexport function classifyComponents(net, { burstDuration = 1.0 } = {}) {\n  const { nodes, edges } = net;\n  const comps = net.components || weakComponents(net.order, edges);\n  const out = [];\n  comps.forEach((ids, i) => {\n    const compId = i + 1;\n    if (ids.length === 1) {\n      const n = nodes.get(ids[0]);\n      out.push({ id: compId, cls: 'single_node', segs: n ? [n.seg] : [],\n        nodes: ids, start: n ? n.seg : null, end: n ? n.seg : null,\n        direction: null, duration: 0, fwd: 0, bwd: 0, prop: 0, conc: 0 });\n      return;\n    }\n    const set = new Set(ids);\n    const segs = [...new Set(ids.map((id) => nodes.get(id).seg))]\n      .sort((a, b) => segPosition(a) - segPosition(b));\n    const times = ids.map((id) => nodes.get(id).t);\n    const duration = Math.max(...times) - Math.min(...times);\n    const sides = [...new Set(ids.map((id) => nodes.get(id).side))].sort();\n\n    /*\n     * A component inside ONE segment is not a burst.\n     *\n     * It used to fall through to the posterior/anterior tests and come out as\n     * a burst, because those only ask which half of the animal the segments\n     * lie in. On one RP3 recording four of seven \"posterior bursts\" were two\n     * peaks in a single hemisegment pair with no propagation links at all —\n     * a count that read as synchronous posterior activity and was nothing of\n     * the kind. Spanning no second segment, such a component supports no claim\n     * about extent or direction, so it is named for what it is and kept out of\n     * the event list, exactly as an isolated peak already was.\n     *\n     * Only the two sides of one segment can join without a second segment —\n     * no edge links two peaks of the same segment on the same side — so a\n     * multi-node single-segment component is bilateral by construction.\n     */\n    if (segs.length === 1) {\n      out.push({ id: compId, cls: 'single_segment', segs, nodes: ids,\n        start: segs[0], end: segs[0], direction: null, duration,\n        fwd: 0, bwd: 0, prop: 0, conc: 0,\n        t0: Math.min(...times), t1: Math.max(...times), sides });\n      return;\n    }\n\n    let fwd = 0, bwd = 0, prop = 0, conc = 0;\n    for (const e of edges.values()) {\n      if (!set.has(e.u) || !set.has(e.v)) continue;\n      if (e.type === 'propagation') prop++;\n      else if (e.type === 'concurrent') conc++;\n      if (e.type !== 'propagation') continue;\n      const pu = segPosition(nodes.get(e.u).seg), pv = segPosition(nodes.get(e.v).seg);\n      if (pu > pv) fwd++; else if (pu < pv) bwd++;\n    }\n    const direction = fwd > bwd ? 'forward' : (bwd > fwd ? 'backward' : 'concurrent');\n\n    const startSeg = segs[segs.length - 1];     // most posterior\n    const endSeg = segs[0];                     // most anterior\n    const fwdPat = FWD_STARTS.includes(startSeg) && FWD_ENDS.includes(endSeg);\n    const bwdPat = BWD_STARTS.includes(endSeg) && BWD_ENDS.includes(startSeg);\n    const moreProp = prop > conc;\n    const longEnough = duration > burstDuration;\n\n    const a4 = segPosition('a4');\n    const posns = segs.map(segPosition);\n    const posterior = posns.length > 0 && Math.min(...posns) >= a4;\n    const anterior = posns.length > 0 && Math.max(...posns) <= a4;\n\n    let cls = null, routeStart = startSeg, routeEnd = endSeg;\n    if (direction === 'forward' && fwdPat) {\n      cls = (fwd > bwd && moreProp && longEnough) ? 'forward' : 'full_burst';\n    } else if (direction === 'backward' && bwdPat) {\n      routeStart = endSeg; routeEnd = startSeg;\n      cls = (bwd > fwd && moreProp && longEnough) ? 'backward' : 'full_burst';\n    } else if (direction === 'concurrent' && (fwdPat || bwdPat)) {\n      cls = 'full_burst';\n    } else if ((direction === 'forward' && bwdPat) || (direction === 'backward' && fwdPat)) {\n      cls = 'full_burst';\n    } else if (posterior) {\n      if (direction === 'forward') {\n        cls = (fwd > bwd && moreProp && longEnough) ? 'posterior_propagation_forward' : 'posterior_burst';\n      } else if (direction === 'backward') {\n        cls = (bwd > fwd && moreProp && longEnough) ? 'posterior_propagation_backward' : 'posterior_burst';\n      } else cls = 'posterior_burst';\n    } else if (anterior) {\n      if (direction === 'forward') {\n        cls = (fwd > bwd && moreProp && longEnough) ? 'anterior_propagation_forward' : 'anterior_burst';\n      } else if (direction === 'backward') {\n        cls = (bwd > fwd && moreProp && longEnough) ? 'anterior_propagation_backward' : 'anterior_burst';\n      } else cls = 'anterior_burst';\n    } else cls = 'unclassified';\n\n    out.push({ id: compId, cls, segs, nodes: ids, start: routeStart, end: routeEnd,\n      direction, duration, fwd, bwd, prop, conc,\n      t0: Math.min(...times), t1: Math.max(...times), sides });\n  });\n  return out;\n}\n\n/** Her class names in the page's display vocabulary — the same ten classes. */"},"componentAsymmetry":{"file":"netbuilder.mjs","code":"/**\n * Bilateral asymmetry of a component, on the same four criteria the chain\n * measure uses — but computed from the component itself.\n *\n * This is the better place for the measurement, and it is the reason the\n * network builder is worth having beyond parity. A component already contains\n * both sides, paired segment by segment through the symmetry links, so\n * \"present on one side only\" is read off the membership rather than inferred\n * by going back to the traces and asking whether the other side crossed a\n * threshold. Amplitude uses the peak intensities the detector already\n * measured, so there is no second normalisation to argue about.\n */\nexport function componentAsymmetry(comp, nodes,\n  { asymLag = 0.5, asymAmp = 0.30, asymExtent = 2 } = {}, allow = () => true,\n  rescued = null) {\n  const L = new Map(), R = new Map();\n  for (const id of comp.nodes) {\n    const n = nodes.get(id);\n    // Segments outside the trusted range leave the test entirely — they are\n    // not counted as missing on either side, which would itself be an\n    // asymmetry. A component built only from excluded segments therefore has\n    // nothing to compare and comes out symmetric.\n    if (!allow(n.seg)) continue;\n    const m = n.side === 'l' ? L : R;\n    // If a side has several peaks in one segment, the earliest is the one the\n    // wave arrived with; the later ones belong to whatever follows.\n    if (!m.has(n.seg) || n.t < m.get(n.seg).t) m.set(n.seg, n);\n  }\n  const all = [...new Set([...L.keys(), ...R.keys()])];\n  let nMissing = 0, missL = 0, missR = 0, maxLag = 0, maxAmp = 0, nWeak = 0;\n  const segs = [];\n  for (const s of all) {\n    let a = L.get(s), b = R.get(s);\n    /*\n     * A rescued maximum stands in for the missing side.\n     *\n     * It then goes through the SAME lag and amplitude tests as a detected\n     * peak, because once a time and an intensity exist there is no reason to\n     * measure it differently — the only thing that distinguishes it is that\n     * the detector did not find it on its own, and that is what the `weak`\n     * criterion records. The segment stops counting as unilateral: absent and\n     * faint are different findings and sharing one count would hide exactly\n     * the distinction the rescue was added to draw.\n     */\n    if (rescued && (!a || !b)) {\n      const want = a ? 'r' : 'l';\n      const got = rescued.get(`${comp.id}|${s}|${want}`);\n      if (got) {\n        const stand = { t: got.t, intensity: got.intensity, seg: s, side: want, weak: true };\n        if (want === 'r') b = stand; else a = stand;\n        nWeak++;\n        segs.push(s);\n      }\n    }\n    if (!a || !b) { nMissing++; if (a) missL++; else missR++; segs.push(s); continue; }\n    const lag = b.t - a.t;\n    if (Math.abs(lag) > Math.abs(maxLag)) maxLag = lag;\n    const den = Math.max(Math.abs(a.intensity), Math.abs(b.intensity));\n    const amp = den > 0 ? (a.intensity - b.intensity) / den : 0;\n    if (Math.abs(amp) > Math.abs(maxAmp)) maxAmp = amp;\n    if (Math.abs(lag) > asymLag || Math.abs(amp) > asymAmp) segs.push(s);\n  }\n  const extentDiff = L.size - R.size;\n  const reasons = [];\n  if (nMissing > 0) reasons.push('unilateral');\n  if (nWeak > 0) reasons.push('weak');\n  if (Math.abs(maxLag) > asymLag) reasons.push('lag');\n  if (Math.abs(maxAmp) > asymAmp) reasons.push('amplitude');\n  if (Math.abs(extentDiff) >= asymExtent) reasons.push('extent');\n  const sides = [];\n  if (nMissing > 0) sides.push(missL > missR ? 'L' : (missR > missL ? 'R' : 'mixed'));\n  if (Math.abs(maxLag) > asymLag) sides.push(maxLag > 0 ? 'L' : 'R');\n  if (Math.abs(maxAmp) > asymAmp) sides.push(maxAmp > 0 ? 'L' : 'R');\n  if (Math.abs(extentDiff) >= asymExtent) sides.push(extentDiff > 0 ? 'L' : 'R');\n  const uniq = [...new Set(sides)];\n  return {\n    any: reasons.length > 0, reasons, nWeak,\n    side: uniq.length === 1 ? uniq[0] : (uniq.length ? 'mixed' : null),\n    nMissing, missingSide: nMissing ? (missL > missR ? 'L' : (missR > missL ? 'R' : 'mixed')) : null,\n    maxLag, maxAmp, extL: L.size, extR: R.size, extentDiff,\n    segs: segs.slice().sort((a, b) => segPosition(a) - segPosition(b)),\n  };\n}"},"asymSegFilter":{"file":"events.mjs","code":"/**\n * Which segments the asymmetry tests may use.\n *\n * `maxSeg` names the most POSTERIOR segment still included; everything\n * anterior of it is in. Ordering is along the body axis (segPosition), not the\n * order the columns happened to arrive in, so T2 is anterior of A1 whether or\n * not the recording contains a thorax.\n *\n * An unknown or empty name means no restriction, which is the only safe way to\n * fail: dropping every segment instead would turn the whole recording\n * symmetric, and that looks exactly like a result.\n */\nexport function asymSegFilter(segNames, maxSeg) {\n  const names = (segNames || []).map((x) => String(x).toLowerCase());\n  const want = String(maxSeg || '').toLowerCase().trim();\n  if (!want || !names.includes(want)) {\n    return { on: false, nameOk: () => true, idxOk: () => true, included: names, label: null };\n  }\n  const cut = segPosition(want);\n  const nameOk = (nm) => segPosition(String(nm).toLowerCase()) <= cut;\n  const included = names.filter(nameOk);\n  const up = (x) => String(x).toUpperCase();\n  return {\n    on: true,\n    nameOk,\n    idxOk: (i) => (names[i] === undefined ? false : nameOk(names[i])),\n    included,\n    label: included.length > 1\n      ? `${up(included[0])}\\u2013${up(included[included.length - 1])}`\n      : up(included[0] || want),\n  };\n}"},"countsByType":{"file":"events.mjs","code":"export function countsByType(events, types) {\n  const counts = {};\n  for (const t of types) counts[t] = 0;\n  let n = 0;\n  for (const e of events) {\n    if (!(e.type in counts)) continue;\n    counts[e.type]++; n++;\n  }\n  const pct = {};\n  for (const t of types) pct[t] = n > 0 ? (100 * counts[t]) / n : 0;\n  return { counts, pct, n };\n}\n\n/**\n * Transition matrix pooled over several recordings.\n *\n * Summed per recording rather than concatenated, so the last event of one prep\n * never appears to be followed by the first event of the next — that boundary\n * transition is an artefact of file order and nothing else.\n */"},"transitionMatrixPooled":{"file":"events.mjs","code":"/**\n * Transition matrix pooled over several recordings.\n *\n * Summed per recording rather than concatenated, so the last event of one prep\n * never appears to be followed by the first event of the next — that boundary\n * transition is an artefact of file order and nothing else.\n */\nexport function transitionMatrixPooled(sequences, types) {\n  const n = types.length;\n  const M = Array.from({ length: n }, () => new Array(n).fill(0));\n  let total = 0;\n  for (const seq of sequences) {\n    const one = transitionMatrix(seq, types);\n    for (let i = 0; i < n; i++) for (let j = 0; j < n; j++) M[i][j] += one.counts[i][j];\n    total += one.total;\n  }\n  const P = M.map((row) => {\n    const s = row.reduce((x, y) => x + y, 0);\n    return row.map((v) => (s ? v / s : 0));\n  });\n  return { counts: M, probs: P, total, types };\n}"},"asymmetryChance":{"file":"events.mjs","code":"/**\n * What fraction of events would carry an asymmetry BY CHANCE alone.\n *\n * Without this the cross-tabulation is unreadable: at one asymmetry every few\n * seconds, almost every event overlaps one whatever the circuit is doing, and\n * \"93% of anterior bursts were asymmetric\" says more about the asymmetry rate\n * than about anterior bursts. The asymmetry times are circularly shifted by a\n * random offset — which preserves their number and their interval structure\n * but destroys any alignment to the chain — and the tagging is redone.\n */\nexport function asymmetryChance(chainEvs, asymEvs, types, p = DEFAULT_PARAMS,\n  { reps = 25, seed = 12345 } = {}) {\n  const out = {};\n  for (const t of types) out[t] = 0;\n  if (!asymEvs.length || !chainEvs.length) return out;\n  const t0 = Math.min(...asymEvs.map((e) => e.t0), ...chainEvs.map((e) => e.t0));\n  const t1 = Math.max(...asymEvs.map((e) => e.t0), ...chainEvs.map((e) => e.t1 ?? e.t0));\n  const span = Math.max(t1 - t0, 1e-9);\n  let s = seed >>> 0;\n  const rnd = () => { s = (s * 1664525 + 1013904223) >>> 0; return s / 4294967296; };\n  const tally = {};\n  for (const t of types) tally[t] = { with: 0, n: 0 };\n  for (let r = 0; r < reps; r++) {\n    const off = rnd() * span;\n    const shifted = asymEvs.map((e) => ({ ...e, t0: t0 + (((e.t0 - t0) + off) % span) }))\n      .sort((a, b) => a.t0 - b.t0);\n    const copy = chainEvs.map((e) => ({ ...e }));\n    const c = tagAsymmetry(copy, shifted, types, p);\n    for (const t of types) { tally[t].with += c[t].with; tally[t].n += c[t].with + c[t].without; }\n  }\n  for (const t of types) out[t] = tally[t].n > 0 ? tally[t].with / tally[t].n : NaN;\n  return out;\n}"},"bleachFraction":{"file":"events.mjs","code":"export function bleachFraction(x) {\n  const k = Math.max(1, Math.round(x.length / 10));\n  const a = evPercentile(x.subarray(0, k), 20);\n  const b = evPercentile(x.subarray(x.length - k), 20);\n  return a > 0 ? (a - b) / a : NaN;\n}\n\n/**\n * `fps` supplies a time base for files that carry no time column — the ImageJ\n * multi-ROI exports are one row per frame and nothing else. `dff` converts raw\n * intensity to a bleaching-corrected dF/F0 on the way in.\n */"},"pmWilcoxon":{"file":"ui.mjs","code":"/**\n * Wilcoxon signed-rank, for the per-recording comparison.\n *\n * The recordings are the SAME on both sides of this comparison — each\n * contributes a median to A and a median to B — so the pairing is real and\n * throwing it away for an unpaired test would discard most of the power. Each\n * animal is its own control.\n *\n * Exact by enumeration up to 15 pairs, normal approximation above. With eight\n * recordings the normal approximation is poor, and an exact test over 2^8 sign\n * assignments costs nothing; approximating here to save 256 iterations would\n * be a worse p-value for no reason. Note the floor: with n pairs the smallest\n * achievable two-sided p is 2/2^n, so eight recordings cannot go below 0.0078\n * however cleanly they separate.\n */\nfunction pmWilcoxon(pairs) {\n  const d = pairs.map(([a, b]) => a - b).filter((x) => Number.isFinite(x) && x !== 0);\n  const n = d.length;\n  if (n < 5) return null;                    // below this nothing can reach 0.05\n  const abs = d.map((x, i) => [Math.abs(x), i]).sort((p1, p2) => p1[0] - p2[0]);\n  const rank = new Array(n);\n  let tieSum = 0;\n  for (let i = 0; i < n;) {\n    let j = i;\n    while (j + 1 < n && abs[j + 1][0] === abs[i][0]) j++;\n    const r = (i + j) / 2 + 1;\n    for (let k = i; k <= j; k++) rank[abs[k][1]] = r;\n    const t = j - i + 1;\n    if (t > 1) tieSum += t * t * t - t;\n    i = j + 1;\n  }\n  let wPlus = 0;\n  for (let i = 0; i < n; i++) if (d[i] > 0) wPlus += rank[i];\n  const total = (n * (n + 1)) / 2;\n  const stat = Math.min(wPlus, total - wPlus);\n\n  if (n <= 15) {\n    let atOrBelow = 0;\n    const combos = 1 << n;\n    for (let m = 0; m < combos; m++) {\n      let w = 0;\n      for (let i = 0; i < n; i++) if (m & (1 << i)) w += rank[i];\n      if (Math.min(w, total - w) <= stat) atOrBelow++;\n    }\n    return { w: stat, n, p: Math.min(1, atOrBelow / combos), exact: true };\n  }\n  const mu = total / 2;\n  const sd = Math.sqrt((n * (n + 1) * (2 * n + 1)) / 24 - tieSum / 48);\n  if (!(sd > 0)) return null;\n  const z = (Math.abs(wPlus - mu) - 0.5) / sd;\n  const t = 1 / (1 + 0.3275911 * (z / Math.SQRT2));\n  const erf = 1 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t\n    - 0.284496736) * t + 0.254829592) * t * Math.exp(-(z / Math.SQRT2) * (z / Math.SQRT2));\n  return { w: stat, n, p: Math.max(0, Math.min(1, 1 - erf)), exact: false };\n}\n\n/** Tie-averaged ranks, for Spearman. */"},"pmMannWhitney":{"file":"ui.mjs","code":"/**\n * Mann-Whitney U, normal approximation with a tie correction.\n *\n * Reported for the POOLED comparison only, and labelled as what it is. Peaks\n * within one animal are not independent observations: a recording with ninety\n * peaks contributes ninety rows and dominates the test, so this p-value\n * answers \"do these two piles of peaks differ\", not \"do these two kinds of\n * event differ in larvae\". The per-recording summary beside it is the\n * comparison that generalises, and with eight recordings it is the one worth\n * reporting.\n */\nfunction pmMannWhitney(x, y) {\n  const a = x.filter(Number.isFinite), b = y.filter(Number.isFinite);\n  const n1 = a.length, n2 = b.length;\n  if (n1 < 3 || n2 < 3) return null;\n  const all = a.map((v) => [v, 0]).concat(b.map((v) => [v, 1])).sort((p, q) => p[0] - q[0]);\n  const rank = new Array(all.length);\n  let tieSum = 0;\n  for (let i = 0; i < all.length;) {\n    let j = i;\n    while (j + 1 < all.length && all[j + 1][0] === all[i][0]) j++;\n    const r = (i + j) / 2 + 1;\n    for (let k = i; k <= j; k++) rank[k] = r;\n    const t = j - i + 1;\n    if (t > 1) tieSum += t * t * t - t;\n    i = j + 1;\n  }\n  let r1 = 0;\n  for (let i = 0; i < all.length; i++) if (all[i][1] === 0) r1 += rank[i];\n  const u1 = r1 - (n1 * (n1 + 1)) / 2;\n  const u = Math.min(u1, n1 * n2 - u1);\n  const mu = (n1 * n2) / 2;\n  const N = n1 + n2;\n  const sd = Math.sqrt((n1 * n2 / 12) * ((N + 1) - tieSum / (N * (N - 1))));\n  if (!(sd > 0)) return null;\n  const z = (Math.abs(u - mu) - 0.5) / sd;\n  // Two-sided normal tail, Abramowitz & Stegun 7.1.26\n  const t = 1 / (1 + 0.3275911 * (z / Math.SQRT2));\n  const erf = 1 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t\n    - 0.284496736) * t + 0.254829592) * t * Math.exp(-(z / Math.SQRT2) * (z / Math.SQRT2));\n  return { u, z, p: Math.max(0, Math.min(1, 1 - erf)), n1, n2 };\n}\n\n/**\n * Wilcoxon signed-rank, for the per-recording comparison.\n *\n * The recordings are the SAME on both sides of this comparison — each\n * contributes a median to A and a median to B — so the pairing is real and\n * throwing it away for an unpaired test would discard most of the power. Each\n * animal is its own control.\n *\n * Exact by enumeration up to 15 pairs, normal approximation above. With eight\n * recordings the normal approximation is poor, and an exact test over 2^8 sign\n * assignments costs nothing; approximating here to save 256 iterations would\n * be a worse p-value for no reason. Note the floor: with n pairs the smallest\n * achievable two-sided p is 2/2^n, so eight recordings cannot go below 0.0078\n * however cleanly they separate.\n */"},"pmSpearman":{"file":"ui.mjs","code":"/**\n * Spearman's rho — Pearson on ranks, so monotone rather than linear.\n *\n * The question along the body is whether a metric rises or falls segment by\n * segment, not whether it does so in a straight line; a metric that climbs\n * steeply then levels off is still a gradient. Rank correlation says that and\n * a linear fit would understate it.\n */\nfunction pmSpearman(xs, ys) {\n  const n = xs.length;\n  if (n < 3) return NaN;\n  const rx = pmRanks(xs), ry = pmRanks(ys);\n  const mx = rx.reduce((a, b) => a + b, 0) / n;\n  const my = ry.reduce((a, b) => a + b, 0) / n;\n  let sxy = 0, sxx = 0, syy = 0;\n  for (let i = 0; i < n; i++) {\n    const dx = rx[i] - mx, dy = ry[i] - my;\n    sxy += dx * dy; sxx += dx * dx; syy += dy * dy;\n  }\n  return (sxx > 0 && syy > 0) ? sxy / Math.sqrt(sxx * syy) : NaN;\n}\n\n/**\n * The tab's own tables, redrawn onto a canvas so the PDF can carry them.\n *\n * Read back out of the DOM rather than rebuilt from the data. The tables on\n * screen are already the product of every filter, exclusion and unit choice in\n * play; regenerating them for the export would be a second implementation of\n * all of that, free to disagree with the first. Reading the rendered table\n * guarantees the sheet and the screen say the same thing.\n */"},"buildMethodsBlocks":{"file":"ui.mjs","code":"/**\n * A methods section written from the settings that were actually used.\n *\n * Every sentence is derived from the live parameters. Nothing here is a fixed\n * string describing what the page \"normally\" does, because the first time\n * someone changed a setting that string would start lying — and a methods\n * section is the one piece of text where being quietly wrong is worst.\n *\n * The parity claims in particular are COMPUTED. The calcium pipeline\n * reproduces the lab's Python only under a particular combination; switch the\n * noise estimator, the amplitude baseline or the units and it no longer does,\n * so the text works out which departures apply and names them rather than\n * carrying a claim that was true when it was written.\n */\nfunction buildMethodsBlocks(a) {\n  const P = (a && a.params) || DEFAULT_PARAMS;\n  const n = (x, d = 2) => (Number.isFinite(x) ? String(Number(x.toFixed(d))) : '—');\n  const nRec = evRecs.length || 1;\n  const segs = (a && a.segNames) || [];\n  const fps = (a && a.fps) || Number($('ev-fps').value) || 5;\n  const frames = a && a.t ? a.t.length : 0;\n  const dff = !!(a && a.dff);\n  const pctUnits = !!(a && a.dffPercent);\n  const dffWin = Number($('ev-dffwin').value) || 60;\n  const recS = frames && fps ? frames / fps : 0;\n  const globalF0 = dffWin >= recS && recS > 0;\n  const unit = dff ? (pctUnits ? 'per cent ΔF/F₀' : 'ΔF/F₀') : 'raw ROI intensity';\n\n  // Smoothing width stated in frames whatever unit it was entered in, since\n  // that is the number a reader can reproduce.\n  const sigFrames = P.gaussOn\n    ? (P.sigmaUnit === 'frames' ? P.gaussSigma\n      : P.sigmaUnit === 'seconds' ? P.gaussSigma * fps\n        : (P.gaussSigma / 1000) * (frames || 1))\n    : 0;\n  const noiseName = P.noiseEst === 'mad' ? '1.4826 × median absolute deviation' : 'standard deviation';\n  const promMult = (P.sensitivity || 10) / 20;\n  const localBase = P.baselineMode === 'local';\n  const net = P.chainer === 'network';\n  const excluded = [...asymExcludedSet()];\n\n  // Which departures from the lab's Python apply, worked out rather than\n  // assumed. An empty list is itself a statement worth printing.\n  const departures = [];\n  if (P.noiseEst === 'mad') departures.push('the prominence threshold is built on a robust (MAD) noise estimate rather than the standard deviation');\n  if (localBase) departures.push('amplitudes are measured from each event’s own foot rather than from the 2nd percentile of the whole trace');\n  if (dff) departures.push(`traces were converted to ${unit} before analysis`);\n  if (Number.isFinite(P.asymRescue) && P.asymRescue < 1) departures.push(`contralateral maxima down to ${n(P.asymRescue)} of the detection threshold were accepted as weak partners`);\n  if (!P.alsOn) departures.push('asymmetric-least-squares drift removal was not applied');\n\n  const blocks = [];\n  blocks.push({ kind: 'note', text: 'Generated from the settings in use when this report was exported. It is a draft: check every value against your own record before submission, and delete anything your experiment did not do.' });\n\n  blocks.push({ kind: 'h', text: 'Acquisition and import' });\n  blocks.push({ kind: 'p', text: `${nRec} recording${nRec === 1 ? '' : 's'} of ${segs.length} segment${segs.length === 1 ? '' : 's'} (${segs.join(', ')}), left and right regions of interest, were analysed at ${n(fps, 3)} frames per second${recS ? ` (${n(recS, 0)} s per recording)` : ''}.` });\n  blocks.push({ kind: 'p', text: dff\n    ? `Fluorescence was expressed as ΔF/F₀${pctUnits ? ' in per cent' : ''}, with F₀ taken as the 10th percentile of ${globalF0 ? 'the whole trace' : `a ${n(dffWin, 0)} s rolling window`}. ${globalF0 ? 'A whole-trace baseline was used so that amplitudes remain comparable between segments; a rolling window adapts to each trace’s own activity and would partly cancel a gradient along the body.' : 'A rolling window corrects for bleaching, at the cost of compressing differences in activity level between segments.'}`\n    : 'Analysis was performed on raw region-of-interest intensity. Amplitudes are therefore in camera units and are not directly comparable between segments, whose resting brightness differs.' });\n\n  blocks.push({ kind: 'h', text: 'Preprocessing and peak detection' });\n  blocks.push({ kind: 'p', text: `${P.gaussOn ? `Traces were smoothed with a Gaussian kernel of σ = ${n(sigFrames, 2)} frames (${n(sigFrames / fps, 2)} s). ` : 'No smoothing was applied. '}${P.alsOn ? `Slow drift was removed by asymmetric least squares (λ = ${P.alsLam}, p = ${P.alsP}, ${P.alsIters} iterations). ` : 'Drift was not removed. '}Peaks were detected on the resulting trace with a prominence threshold of ${n(promMult, 2)} × the ${noiseName} of that trace, computed per trace and so per segment and side. Segments whose signal range fell below ${n(P.minRange, 3)} were treated as silent and excluded.` });\n\n  blocks.push({ kind: 'h', text: 'Peak measurement' });\n  blocks.push({ kind: 'p', text: `Amplitude was measured as the value at the maximum minus ${localBase ? 'a local baseline, taken as the 25th percentile of a 0.4 s window centred on the trough preceding the peak' : 'the 2nd percentile of the whole trace'}. Onset and offset were the 30 per cent crossings either side of the maximum, bounded by the minima between neighbouring peaks. Rise and decay times therefore span 30–100 per cent of the transient, duration is the width at 30 per cent of peak height, and rise and fall rates divide the 30–100 per cent amplitude by the corresponding time. A peak whose signal had not returned to the 30 per cent level before the following event was flagged truncated and excluded from duration, decay and fall-rate statistics.` });\n  if (localBase) blocks.push({ kind: 'p', text: 'The first peak of each trace has no preceding trough and retains the whole-trace baseline.' });\n\n  blocks.push({ kind: 'h', text: 'Event grouping' });\n  blocks.push({ kind: 'p', text: net\n    ? `Peaks were assembled into events as connected components of a graph in which peaks in adjacent segments on the same side were linked when separated by no more than ${n(P.propTol)} s, and left and right peaks within a segment were linked when separated by no more than ${n(P.symTol)} s. Components shorter than ${n(P.burstDuration ?? 1)} s were not classified as propagations. Components were then labelled by the direction and extent of their constituent links.`\n    : `Peaks were chained into events across segments on burst onset, with a maximum onset lag of ${n(P.maxLag)} s between adjacent segments.` });\n\n  /*\n   * The classification rules, written out rather than named.\n   *\n   * \"Ten classes, direction x extent\" tells a reader nothing they can check or\n   * reproduce. The conditions are what the page actually applies, and they are\n   * worth stating in full because several of them interact: a component can\n   * satisfy the direction test and still be called a burst for failing the\n   * duration one.\n   */\n  blocks.push({ kind: 'h', text: 'Event classification' });\n  if (net) {\n    blocks.push({ kind: 'p', text: `Each component was labelled from three `\n      + `properties: the DIRECTION of its propagation links (forward where more `\n      + `links ran anteriorly than posteriorly, backward where more ran `\n      + `posteriorly, concurrent where the two were equal); its EXTENT, as the `\n      + `most anterior and most posterior segments it reached; and its `\n      + `DURATION, the time from its first peak to its last.` });\n    blocks.push({ kind: 'p', text: `A component qualified as a travelling wave `\n      + `only if all four of the following held: its extreme segments matched a `\n      + `whole-animal route (posterior A5\\u2013A8 to anterior A1\\u2013T1 for `\n      + `forward, the reverse for backward); its propagation links agreed on a `\n      + `direction; those links outnumbered the concurrent ones; and it lasted `\n      + `longer than ${n(P.burstDuration ?? 1)} s. Failing any of them, a `\n      + `component spanning that route was called a full burst \\u2014 `\n      + `synchronous activity across the animal rather than a wave crossing it.` });\n    blocks.push({ kind: 'p', text: `Components not spanning the whole animal `\n      + `were assigned by which half they occupied, split at A4: those confined `\n      + `to A4 and posterior, and those confined to A4 and anterior. Within `\n      + `each half the same direction and duration tests applied, giving a `\n      + `forward or backward propagation where they were met and a burst where `\n      + `they were not. A component meeting none of these descriptions was left `\n      + `unclassified.` });\n  blocks.push({ kind: 'p', text: `A component confined to a SINGLE segment was `\n    + `not classified as an event at all. Spanning no second segment it `\n    + `supports no claim about direction or extent, so such components were `\n    + `counted separately as single-segment activity, divided into those with `\n    + `one side present and those with both. They are reported in the counts `\n    + `table and excluded from event rates and from the asymmetry denominator.` });\n    if (evScheme === 'fine') {\n      blocks.push({ kind: 'p', text: `Counts are reported under the ten-class `\n        + `scheme, which keeps those labels separate: forward and backward `\n        + `propagation, anterior and posterior propagation each in both `\n        + `directions, full burst, anterior burst, posterior burst, and `\n        + `unclassified. Asymmetry is reported alongside them and is not `\n        + `mutually exclusive with them, being measured from the left\\u2013right `\n        + `difference within an event rather than from its route.` });\n    } else {\n      blocks.push({ kind: 'p', text: `Counts are reported under the five-class `\n        + `scheme, which pools the directional labels into waves, bursts and `\n        + `asymmetry. The same events underlie both schemes; only the labelling `\n        + `differs, and nothing is re-detected when it is changed.` });\n    }\n  } else {\n    blocks.push({ kind: 'p', text: `Chains were labelled by the slope of burst `\n      + `onset against segment position: a chain counted as propagating when `\n      + `onset advanced by more than ${n(COMPOSITION_PARAMS.propSlope, 2)} s per `\n      + `segment and the fit to segment index reached an R\\u00b2 of `\n      + `${n(COMPOSITION_PARAMS.propR2, 2)}, and as synchronous otherwise. `\n      + `Direction followed the sign of the slope, and extent followed the `\n      + `segments the chain covered.` });\n  }\n\n  blocks.push({ kind: 'h', text: 'Bilateral asymmetry' });\n  blocks.push({ kind: 'p', text: `An event was counted asymmetric if any of the following applied within ${P.asymSegMax ? `segment ${String(P.asymSegMax).toUpperCase()} and anterior of it` : 'any segment'}: a segment active on one side only; an interhemispheric onset difference exceeding ${n(P.asymLag)} s; a peak amplitude difference exceeding ${n(P.asymAmp)} of the larger side; or a difference of at least ${P.asymExtent} segments in how far the two sides reached. The criteria are independent and a single event may meet several, so criterion counts are reported as firings rather than as a share of events.${excluded.length ? ` Events classified as ${excluded.join(', ')} were excluded from the asymmetry analysis and removed from its denominator.` : ''}` });\n\n  blocks.push({ kind: 'h', text: 'Statistics' });\n  blocks.push({ kind: 'p', text: 'The recording was the unit of analysis throughout: peaks within one preparation are not independent, so per-recording medians were compared rather than pooled peaks. Paired comparisons used the exact Wilcoxon signed-rank test by enumeration of sign assignments; gradients along the body were tested as Spearman correlations computed within each recording and then tested against zero. With n paired recordings no exact two-sided p can fall below 2/2^n, which is the floor on significance for a set of this size.' });\n\n  blocks.push({ kind: 'h', text: 'Relationship to the laboratory Python pipeline' });\n  blocks.push({ kind: 'p', text: departures.length\n    ? `The following settings depart from that pipeline, so results are not directly comparable with it: ${departures.join('; ')}.`\n    : 'Detection and measurement reproduce the laboratory’s Python pipeline: the same smoothing, the same drift removal, a prominence threshold of the same multiple of the trace standard deviation, and the same whole-trace percentile baseline with 30 per cent crossings.' });\n\n  /*\n   * The dataset's own numbers, kept in their own section so they can be moved\n   * or dropped: they describe this set of recordings under these settings, not\n   * the method, and they go stale the moment either changes.\n   */\n  const tags = (a && a.peakTags) || [];\n  const withM = tags.filter((g) => g.m);\n  const truncN = withM.filter((g) => g.m.truncated).length;\n  const evN = (a && a.fineEvents ? a.fineEvents.length : (a && a.events ? a.events.length : 0));\n  if (withM.length) {\n    blocks.push({ kind: 'h', text: 'This dataset' });\n    blocks.push({ kind: 'p', text: `In the recording shown, ${withM.length} peaks were measured and `\n      + `${evN} events classified. ${truncN} of ${withM.length} peaks `\n      + `(${Math.round(100 * truncN / withM.length)} per cent) were flagged truncated and are `\n      + `excluded from duration, decay and fall-rate statistics.` });\n  }\n\n  blocks.push({ kind: 'h', text: 'Parameters' });\n  blocks.push({ kind: 'kv', rows: [\n    ['frame rate', `${n(fps, 3)} fps`],\n    ['units', unit],\n    ...(dff ? [['F\\u2080 window', globalF0 ? 'whole trace' : `${n(dffWin, 0)} s rolling`]] : []),\n    /*\n     * Both the resolved width and the setting that produced it.\n     *\n     * Under the 'relative' unit the control holds a thousandth of the\n     * recording length, so the resolved figure cannot be typed back in: the\n     * same 0.2 gives 0.26 frames on a 1300-frame recording and 0.81 on a\n     * 4060-frame one. A table meant for reproducing an analysis has to carry\n     * what was entered, not only what it came to.\n     */\n    ['Gaussian \\u03c3', P.gaussOn\n      ? `${n(sigFrames, 2)} frames  (entered ${n(P.gaussSigma, 3)}, `\n        + `${P.sigmaUnit || 'relative'})`\n      : 'off'],\n    ['ALS drift', P.alsOn ? `\\u03bb=${P.alsLam}, p=${P.alsP}, ${P.alsIters} iterations` : 'off'],\n    ['noise estimate', P.noiseEst === 'mad' ? 'MAD (robust)' : 'standard deviation'],\n    ['prominence', `${n(promMult, 2)} \\u00d7 \\u03c3 of each trace`],\n    ['minRange', n(P.minRange, 3)],\n    ['amplitude baseline', localBase ? 'local (event foot)' : 'global (2nd percentile)'],\n    ['onset / offset', '30 per cent crossings'],\n    ['grouping', 'network components'],\n    ['propTol', `${n(P.propTol)} s`],\n    ['symTol', `${n(P.symTol)} s`],\n    ['burst <', `${n(P.burstDuration ?? 1)} s`],\n    ['asymLag', `${n(P.asymLag)} s`],\n    ['asymAmp', `${n(P.asymAmp)} \\u00d7 larger side`],\n    ['asymExtent', `${P.asymExtent} segments`],\n    ['asymRescue', Number.isFinite(P.asymRescue) && P.asymRescue < 1\n      ? `${n(P.asymRescue)} \\u00d7 threshold` : 'off'],\n    ['asym segments', P.asymSegMax ? `${String(P.asymSegMax).toUpperCase()} and anterior` : 'all'],\n    ...(excluded.length ? [['classes excluded', excluded.join(', ')]] : []),\n  ] });\n\n  return blocks;\n}\n\n/**\n * One PDF holding every loaded recording, then the group.\n *\n * The single-figure export captures what is on screen, which is one recording.\n * This walks the whole set: each recording is selected, re-analysed under the\n * CURRENT parameters and captured, and the group figures follow at the end. So\n * the document answers \"what does this set look like, recording by recording,\n * and what do they come to together\" in the order someone reads it.\n *\n * Re-analysing is the slow part and cannot be skipped — the trace figure needs\n * the matrices, not the per-recording summary the group tables are built from.\n * The loop yields between recordings so the status line paints; without that\n * the page simply freezes for the whole run with no sign it is working.\n */"}};
+const DOC_SOURCE = {"parseCSV":{"file":"events.mjs","code":"/**\n * `fps` supplies a time base for files that carry no time column — the ImageJ\n * multi-ROI exports are one row per frame and nothing else. `dff` converts raw\n * intensity to a bleaching-corrected dF/F0 on the way in.\n */\nexport function parseCSV(text, { preferCell = null, fps = null, dff = false,\n  dffWindowS = 60, dffPct = 10, dffPercent = false } = {}) {\n  const lines = text.split(/\\r?\\n/).filter((l) => l.trim() && !l.trim().startsWith('#'));\n  if (!lines.length) throw new Error('no data rows');\n  const head = lines[0].split(',').map((s) => s.trim());\n  const rows = lines.slice(1).map((l) => l.split(','));\n\n  let tIdx = head.findIndex((h) => /^(time_s|time|t|sec|seconds|frame)$/i.test(h));\n  const isFrameCol = tIdx >= 0 && /^frame$/i.test(head[tIdx]);\n  let t;\n  if (tIdx < 0) {\n    if (!fps || !(fps > 0)) {\n      throw new Error('no time column — give a frame rate, or add a column named time_s');\n    }\n    t = Float64Array.from(rows, (_, i) => i / fps);\n  } else if (isFrameCol && fps > 0) {\n    t = Float64Array.from(rows, (r) => Number(r[tIdx]) / fps);\n  } else {\n    t = Float64Array.from(rows.map((r) => Number(r[tIdx])));\n  }\n  if (tIdx < 0) tIdx = -1;\n\n  const segCol = head.findIndex((h) => /^(segment|seg|neuromere|roi)$/i.test(h));\n  const valCol = head.findIndex((h) => /^(value|dff|signal|intensity|f)$/i.test(h));\n  const sideCol = head.findIndex((h) => /^(side|hemisphere|lr)$/i.test(h));\n\n  // ---- long format ----\n  if (segCol >= 0 && valCol >= 0) {\n    const times = [...new Set(rows.map((r) => Number(r[tIdx])))].sort((a, b) => a - b);\n    const tIndex = new Map(times.map((v, i) => [v, i]));\n    const bySeg = new Map();\n    for (const r of rows) {\n      const side = sideCol >= 0 ? r[sideCol].trim() : 'L';\n      const k = `${r[segCol].trim()}|${side}`;\n      if (!bySeg.has(k)) bySeg.set(k, new Float64Array(times.length));\n      bySeg.get(k)[tIndex.get(Number(r[tIdx]))] = Number(r[valCol]);\n    }\n    return buildSides([...bySeg.keys()].map((k) => ({ key: k, data: bySeg.get(k) })),\n      Float64Array.from(times), preferCell);\n  }\n\n  // ---- wide ----\n  const cols = head.map((h, i) => ({ h, i })).filter((c) => c.i !== tIdx);\n  const dtS = t.length > 1 ? (t[t.length - 1] - t[0]) / (t.length - 1) : 1;\n  const win = Math.max(9, Math.round(dffWindowS / Math.max(dtS, 1e-9)));\n  const series = cols.map((c) => {\n    const raw = Float64Array.from(rows.map((r) => Number(r[c.i])));\n    return {\n      key: c.h,\n      /*\n       * Scaled to PERCENT at the point of conversion, not on the way to a\n       * label.\n       *\n       * Everything downstream — detection, metrics, tables, exports — then\n       * carries one unit, and a number read off the figure is the number in\n       * the CSV. Converting for display only would leave an amplitude of 0.4\n       * in a table under an axis reading 40%, which is the kind of mismatch\n       * that survives into a manuscript.\n       *\n       * Detection is unaffected: the prominence threshold is a multiple of\n       * the trace's own SD, so it scales with the data. `minRange` is the one\n       * absolute threshold, and the UI rescales it alongside this.\n       */\n      data: dff\n        ? (dffPercent\n          ? rollingDFF(raw, { winSamples: win, pct: dffPct }).map((v) => v * 100)\n          : rollingDFF(raw, { winSamples: win, pct: dffPct }))\n        : raw,\n      raw,\n      bleach: bleachFraction(raw),\n    };\n  });\n  const out = buildSides(series, t, preferCell);\n  out.dff = !!dff;\n  out.dffPercent = !!(dff && dffPercent);\n  out.bleach = series.map((s) => s.bleach).filter(Number.isFinite);\n  return out;\n}\n\n/** Split named series into anterior-first left/right matrices. */"},"rollingDFF":{"file":"events.mjs","code":"/**\n * Rolling-baseline dF/F0.\n *\n * A raw GCaMP intensity trace bleaches — these recordings lose between 5% and\n * 37.5% of their baseline over the run — so a single F0 taken over the whole\n * trace makes early bursts look large and late ones look small, and a detector\n * with one threshold then finds bursts only at the start. The baseline is\n * therefore tracked locally: F0(i) is a low percentile of a window centred on\n * i, which follows the bleaching without following the bursts, as long as the\n * window is several cycles long.\n */\nexport function rollingDFF(x, { winSamples = 300, pct = 10 } = {}) {\n  const n = x.length, half = Math.max(1, Math.round(winSamples / 2));\n  // The baseline is evaluated on a coarse grid and interpolated rather than\n  // sorted afresh at every sample. Bleaching is smooth on the scale of the\n  // window, so the grid loses nothing, and a per-sample sort is ~10x the work\n  // for six 3000-frame recordings — enough to stall the page on import.\n  const stride = Math.max(1, Math.round(half / 5));\n  const gi = [], gv = [];\n  const buf = new Float64Array(Math.min(n, half * 2 + 1));\n  for (let i = 0; i < n; i += stride) {\n    const a = Math.max(0, i - half), b = Math.min(n, i + half + 1), m = b - a;\n    for (let j = 0; j < m; j++) buf[j] = x[a + j];\n    gi.push(i); gv.push(evPercentile(buf.subarray(0, m), pct));\n  }\n  if (gi[gi.length - 1] !== n - 1) {\n    const a = Math.max(0, n - 1 - half), m = n - a;\n    for (let j = 0; j < m; j++) buf[j] = x[a + j];\n    gi.push(n - 1); gv.push(evPercentile(buf.subarray(0, m), pct));\n  }\n  const out = new Float64Array(n);\n  let k = 0;\n  for (let i = 0; i < n; i++) {\n    while (k + 1 < gi.length - 1 && gi[k + 1] < i) k++;\n    const i0 = gi[k], i1 = gi[k + 1] ?? i0;\n    const f = i1 > i0 ? (i - i0) / (i1 - i0) : 0;\n    const f0 = gv[k] + (( gv[k + 1] ?? gv[k]) - gv[k]) * Math.max(0, Math.min(1, f));\n    out[i] = (x[i] - f0) / Math.max(Math.abs(f0), 1e-9);\n  }\n  return out;\n}\n\n/** Fractional loss of baseline from the first tenth of the trace to the last. */"},"smoothingSamples":{"file":"peakmetrics.mjs","code":"/**\n * Smoothing width in SAMPLES, from a setting and its unit.\n *\n * `relative` is the page's original convention, where the width is a\n * thousandth of the recording length. It keeps a figure looking the same\n * whatever the recording, which is useful for a quick look and wrong for\n * measurement: the same setting smooths a 4,000-frame recording five times\n * harder than an 800-frame one, so amplitudes and durations pooled across\n * recordings of different lengths are not comparable.\n *\n * `frames` and `seconds` are absolute and are what a methods section can\n * state. Measurement work should use one of those.\n */\nexport function smoothingSamples(sigma, unit, { n, fps }) {\n  if (unit === 'frames') return sigma;\n  if (unit === 'seconds') return sigma * (fps || 1);\n  return (sigma / 1000) * n;\n}\n\n/**\n * Per-peak metrics, after the lab's peak-picking GUI.\n *\n * Baseline is the 2nd percentile of the WHOLE trace, not a local window. In a\n * recording with closely spaced events there is no quiet neighbourhood to\n * measure a local baseline in — the inter-peak intervals are short and higher\n * percentiles are contaminated by the tails of neighbouring peaks — so a low\n * global percentile is the robust choice.\n *\n * Onset and offset are the 30% crossings either side of the maximum. The\n * offset search stops at the minimum between this peak and the next: if the\n * signal has not come back down to 30% by then, the following event is already\n * rising and the decay has been cut short. Such a peak keeps its amplitude,\n * which is still sound, but is flagged `truncated` and must be left out of\n * duration statistics — a truncated duration is not a short event, it is an\n * unmeasured one.\n *\n * @param y      the trace metrics are measured on (smoothed, drift-removed)\n * @param peaks  frame indices of the maxima, ascending\n * @param t      time per frame, seconds\n */"},"gaussianFilter1d":{"file":"prominence.mjs","code":"/**\n * scipy.ndimage.gaussian_filter1d, mode 'reflect', truncate 4.0.\n *\n * 'reflect' here is scipy's (d c b a | a b c d | d c b a) — the edge sample is\n * repeated. That is NOT the same as numpy's 'reflect' padding, and getting it\n * wrong shifts the first and last few peaks.\n */\nexport function gaussianFilter1d(x, sigma, truncate = 4.0) {\n  const n = x.length;\n  const out = new Float64Array(n);\n  if (!(sigma > 0) || n === 0) { out.set(x); return out; }\n  const radius = Math.floor(truncate * sigma + 0.5);\n  if (radius < 1) { out.set(x); return out; }\n  const k = new Float64Array(2 * radius + 1);\n  let sum = 0;\n  for (let i = -radius; i <= radius; i++) {\n    const v = Math.exp(-0.5 * (i * i) / (sigma * sigma));\n    k[i + radius] = v; sum += v;\n  }\n  for (let i = 0; i < k.length; i++) k[i] /= sum;\n  const at = (i) => {\n    // scipy 'reflect': index -1 maps to 0, -2 to 1, n to n-1, n+1 to n-2\n    let j = i;\n    if (j < 0) j = -j - 1;\n    if (j >= n) j = 2 * n - j - 1;\n    return x[Math.max(0, Math.min(n - 1, j))];\n  };\n  for (let i = 0; i < n; i++) {\n    let acc = 0;\n    for (let d = -radius; d <= radius; d++) acc += k[d + radius] * at(i + d);\n    out[i] = acc;\n  }\n  return out;\n}\n\n/**\n * scipy.signal._peak_finding_utils._local_maxima_1d.\n *\n * A plateau of equal samples flanked by strictly smaller ones counts once, at\n * its midpoint rounded down. The first and last samples can never be maxima,\n * which is why the loop runs over 1 .. n-2.\n */"},"removeDrift":{"file":"peakmetrics.mjs","code":"export function removeDrift(y, opts) {\n  const z = alsBaseline(y, opts);\n  const out = new Float64Array(y.length);\n  for (let i = 0; i < y.length; i++) out[i] = y[i] - z[i];\n  return out;\n}\n\n/**\n * Smoothing width in SAMPLES, from a setting and its unit.\n *\n * `relative` is the page's original convention, where the width is a\n * thousandth of the recording length. It keeps a figure looking the same\n * whatever the recording, which is useful for a quick look and wrong for\n * measurement: the same setting smooths a 4,000-frame recording five times\n * harder than an 800-frame one, so amplitudes and durations pooled across\n * recordings of different lengths are not comparable.\n *\n * `frames` and `seconds` are absolute and are what a methods section can\n * state. Measurement work should use one of those.\n */"},"alsBaseline":{"file":"peakmetrics.mjs","code":"/**\n * Asymmetric Least Squares baseline (Eilers & Boelens).\n *\n * A flexible curve is fitted to the trace and residuals are reweighted so that\n * points ABOVE the curve — the calcium transients — are almost ignored, while\n * points below it pull the curve down. After a few iterations the curve traces\n * the drifting resting level and passes under the events rather than through\n * them.\n *\n * `lam` sets stiffness and `p` the asymmetry. The defaults are the lab's:\n * 1e5 and 0.01, ten iterations.\n */\nexport function alsBaseline(y, { lam = 1e5, p = 0.01, iters = 10 } = {}) {\n  const n = y.length;\n  const w = new Float64Array(n).fill(1);\n  let z = Float64Array.from(y);\n  for (let k = 0; k < iters; k++) {\n    z = solvePenta(w, lam, y);\n    for (let i = 0; i < n; i++) w[i] = y[i] > z[i] ? p : 1 - p;\n  }\n  return z;\n}\n\n/** Trace with ALS drift removed; returns a copy, never the input. */"},"madSigma":{"file":"prominence.mjs","code":"/**\n * Robust sigma from the median absolute deviation.\n *\n * 1.4826 * MAD equals the standard deviation for Gaussian noise, so this is\n * the SAME quantity as `std` on a trace that holds nothing but noise, and a\n * threshold written as \"0.5 sigma\" means the same thing either way. The\n * difference appears only where the trace holds EVENTS: they enter the SD in\n * full and barely move the median, so SD measures noise-plus-signal while this\n * measures noise.\n *\n * That matters for a detection threshold, because a threshold set from SD\n * rises in exactly the traces that are most active — a busy trace raises its\n * own bar, and its smaller transients are judged against a limit its larger\n * ones created.\n */\nexport function madSigma(x) {\n  const n = x.length;\n  if (!n) return 0;\n  const med = (arr) => {\n    const v = Float64Array.from(arr).sort();\n    return v.length % 2 ? v[(v.length - 1) / 2]\n      : (v[v.length / 2 - 1] + v[v.length / 2]) / 2;\n  };\n  const m = med(x);\n  const dev = new Float64Array(n);\n  for (let i = 0; i < n; i++) dev[i] = Math.abs(x[i] - m);\n  return 1.4826 * med(dev);\n}\n\n/**\n * @param noise 'sd' reproduces the lab's Python exactly; 'mad' uses the\n *        robust estimator above. 'sd' is the default so parity is never lost\n *        by accident.\n */"},"prominenceForSensitivity":{"file":"prominence.mjs","code":"/**\n * @param noise 'sd' reproduces the lab's Python exactly; 'mad' uses the\n *        robust estimator above. 'sd' is the default so parity is never lost\n *        by accident.\n */\nexport function prominenceForSensitivity(x, sensitivity, noise = 'sd') {\n  let mx = 0;\n  for (let i = 0; i < x.length; i++) { const a = Math.abs(x[i]); if (a > mx) mx = a; }\n  if (mx <= 1.1) return sensitivity / 100;\n  const sigma = noise === 'mad' ? madSigma(x) : std(x);\n  return sigma * (sensitivity / 20);\n}\n\n/**\n * The lab's sigma convention, from data_processing_V2.apply_gaussian_filter:\n *\n *   sigma_points = (sigma_value / 1000) * data_length\n *\n * Worth knowing: the smoothing therefore scales with RECORDING LENGTH. The\n * same σ setting smooths a 10-minute recording twice as hard as a 5-minute\n * one, so peak counts from runs of different duration are not directly\n * comparable unless σ was adjusted. Reproduced as-is, because matching the\n * existing analysis is the point; `sigmaSamples` below is the escape hatch.\n */"},"findPeaks":{"file":"prominence.mjs","code":"export function findPeaks(x, { prominence = null, wlen = null } = {}) {\n  const cand = localMaxima1d(x);\n  if (prominence === null) return { peaks: cand, prominences: null };\n  const { prominences, leftBases, rightBases } = peakProminences(x, cand, wlen);\n  const peaks = [], proms = [], lb = [], rb = [];\n  for (let i = 0; i < cand.length; i++) {\n    if (prominences[i] >= prominence) {\n      peaks.push(cand[i]); proms.push(prominences[i]);\n      lb.push(leftBases[i]); rb.push(rightBases[i]);\n    }\n  }\n  return { peaks, prominences: proms, leftBases: lb, rightBases: rb };\n}\n\n/**\n * The lab's own sensitivity rule, from signal_viewer_V2.find_peaks:\n *\n *   is_normalized = max(abs(data)) <= 1.1\n *   prominence    = sensitivity/100            if normalised\n *                 = std(data) * sensitivity/20 otherwise\n *\n * Note it is derived from the PROCESSED trace — after smoothing — so the\n * Gaussian has to be applied first or the threshold is taken from a noisier\n * signal and too few peaks survive.\n */\n/**\n * Robust sigma from the median absolute deviation.\n *\n * 1.4826 * MAD equals the standard deviation for Gaussian noise, so this is\n * the SAME quantity as `std` on a trace that holds nothing but noise, and a\n * threshold written as \"0.5 sigma\" means the same thing either way. The\n * difference appears only where the trace holds EVENTS: they enter the SD in\n * full and barely move the median, so SD measures noise-plus-signal while this\n * measures noise.\n *\n * That matters for a detection threshold, because a threshold set from SD\n * rises in exactly the traces that are most active — a busy trace raises its\n * own bar, and its smaller transients are judged against a limit its larger\n * ones created.\n */"},"prominenceBursts":{"file":"events.mjs","code":"/**\n * Bursts from the prominence detector, in the shape the chainer expects.\n *\n * The Python pipeline's own smoothing is applied first, because its threshold\n * is derived from the standard deviation of the SMOOTHED trace — taking it\n * from the raw one gives a larger threshold and too few peaks. Boundaries come\n * from the conservative-hybrid rules so that an event has an honest extent in\n * the lanes; the chainer only reads onsets, so they do not affect detection.\n *\n * `peak` is reported on the trace's own normalised scale rather than in raw\n * units, so that it means the same thing as the threshold detector's `peak`\n * everywhere downstream.\n */\nexport function prominenceBursts(x, t, p = DEFAULT_PARAMS) {\n  const dt = (t && t.length > 1) ? (t[1] - t[0]) : 0.2;\n  const fps = dt > 0 ? 1 / dt : 5;\n  const w = p.gaussOn && p.gaussSigma > 0\n    ? smoothingSamples(p.gaussSigma, p.sigmaUnit || 'relative', { n: x.length, fps })\n    : 0;\n  let y = w > 0 ? gaussianFilter1d(x, w) : Float64Array.from(x);\n  if (p.alsOn) {\n    y = removeDrift(y, { lam: p.alsLam, p: p.alsP, iters: p.alsIters });\n  }\n  const prom = prominenceForSensitivity(y, p.sensitivity, p.noiseEst);\n  const { peaks } = findPeaks(y, { prominence: prom });\n  if (!peaks.length) {\n    // Still carries the prepared trace, so a row with no peaks can be shown as\n    // the detector saw it rather than not at all.\n    const none = [];\n    none.prepared = y; none.promThreshold = prom;\n    return none;\n  }\n  const nb = peakBoundaries(y, peaks);\n  const nrm = normaliseTrace(x);\n  /*\n   * Measured on the SAME trace the peaks were found on. Measuring on a\n   * differently preprocessed copy would report an amplitude for a maximum that\n   * is not a maximum there, and the two would drift apart silently.\n   */\n  const mets = peakMetrics(y, peaks, t, { baselineMode: p.baselineMode });\n  const out = [];\n  for (let i = 0; i < peaks.length; i++) {\n    const b = nb[i];\n    const on = t[Math.min(b.on, t.length - 1)];\n    const off = t[Math.min(Math.max(b.off, b.peak), t.length - 1)];\n    out.push({\n      on, off: off > on ? off : on + (t[1] - t[0] || 0.2),\n      peak: nrm.y[b.peak], peakT: t[b.peak],\n      peakIndex: b.peak, prominence: prom,\n      metrics: mets[i],\n    });\n  }\n  /*\n   * The prepared trace and the threshold that was applied to it, carried on\n   * the returned list.\n   *\n   * The weak-peak rescue has to ask \"is there a maximum here that just missed\n   * the cut\", and it must ask it of the SAME smoothed, drift-removed trace the\n   * detector used — re-deriving it elsewhere would mean comparing against a\n   * threshold computed from a slightly different signal, and the rescue would\n   * sometimes contradict the detection it is meant to extend. Attached to the\n   * array rather than returned separately so every existing caller is\n   * untouched.\n   */\n  out.prepared = y;\n  out.promThreshold = prom;\n  return out;\n}\n\n/** Least-squares fit of ys on xs, with the R² that says whether it means much. */"},"peakBoundaries":{"file":"prominence.mjs","code":"/**\n * Peak boundaries, after peak_analysis.find_peak_boundaries_conservative_hybrid.\n *\n * The network builder links on peak times and never looks at these, so they do\n * not affect which events are detected or how they chain. They exist so an\n * event drawn in the lanes has an honest extent instead of a nominal one, and\n * so durations can be exported.\n *\n * Onset: walk back to the first sample at or below 10% of the way from a local\n * baseline (20th percentile of +/-15 samples) to the peak, capped at twice the\n * estimated half-width.\n *\n * Offset: the local minimum ahead, within the smaller of a fixed cap and 60%\n * of the distance to the next peak — and then the rule that does the real\n * work: if that minimum lies BELOW the onset value, use instead the first\n * sample that falls back to the onset value. Without it an offset slides down\n * a decaying baseline and swallows the gap to the next event.\n */\nexport function peakBoundaries(y, peaks, { deltaTFactor = 1.0 } = {}) {\n  const n = y.length;\n  const pct = (arr, q) => {\n    const a = Float64Array.from(arr).sort();\n    if (!a.length) return NaN;\n    const p = (q / 100) * (a.length - 1);\n    const lo = Math.floor(p), hi = Math.ceil(p);\n    return lo === hi ? a[lo] : a[lo] + (a[hi] - a[lo]) * (p - lo);\n  };\n  const estWidth = (i) => {\n    const base = pct(y.slice(Math.max(0, i - 20), Math.min(n, i + 20)), 10);\n    const amp = y[i] - base;\n    if (!(amp > 0)) return 20;\n    const half = base + amp * 0.5;\n    let lw = 0, rw = 0;\n    for (let j = i - 1; j > Math.max(0, i - 50); j--) if (y[j] <= half) { lw = i - j; break; }\n    for (let j = i + 1; j < Math.min(n, i + 50); j++) if (y[j] <= half) { rw = j - i; break; }\n    return Math.min(Math.max(lw, rw, 10), 50);\n  };\n  const maxOn = Math.max(10, Math.round(30 * deltaTFactor));\n  const maxOff = Math.max(15, Math.round(50 * deltaTFactor));\n  const out = [];\n  for (let p = 0; p < peaks.length; p++) {\n    const i = peaks[p];\n    const w = estWidth(i);\n    const searchOn = Math.min(maxOn, w * 2);\n    const localBase = pct(y.slice(Math.max(0, i - 15), Math.min(n, i + 15)), 20);\n    const thr = localBase + 0.1 * (y[i] - localBase);\n    let on = i;\n    for (let j = i - 1; j > Math.max(0, i - searchOn); j--) if (y[j] <= thr) { on = j; break; }\n    if (on === i) on = Math.max(0, i - w);\n    const onVal = y[on];\n\n    const next = p + 1 < peaks.length ? peaks[p + 1] : null;\n    let searchOff = next !== null\n      ? Math.min(maxOff, Math.floor(0.6 * (next - i)), 100)\n      : Math.min(maxOff, w * 3, 80);\n    searchOff = Math.max(searchOff, 10);\n    const end = Math.min(n, i + searchOff);\n    let off = Math.min(n - 1, i + 1), minV = Infinity;\n    for (let j = i + 1; j < end; j++) if (y[j] < minV) { minV = y[j]; off = j; }\n    if (minV < onVal) {\n      for (let j = i + 1; j < end; j++) if (y[j] <= onVal) { off = j; break; }\n    }\n    out.push({ peak: i, on, off });\n  }\n  return out;\n}"},"peakMetrics":{"file":"peakmetrics.mjs","code":"/**\n * Per-peak metrics, after the lab's peak-picking GUI.\n *\n * Baseline is the 2nd percentile of the WHOLE trace, not a local window. In a\n * recording with closely spaced events there is no quiet neighbourhood to\n * measure a local baseline in — the inter-peak intervals are short and higher\n * percentiles are contaminated by the tails of neighbouring peaks — so a low\n * global percentile is the robust choice.\n *\n * Onset and offset are the 30% crossings either side of the maximum. The\n * offset search stops at the minimum between this peak and the next: if the\n * signal has not come back down to 30% by then, the following event is already\n * rising and the decay has been cut short. Such a peak keeps its amplitude,\n * which is still sound, but is flagged `truncated` and must be left out of\n * duration statistics — a truncated duration is not a short event, it is an\n * unmeasured one.\n *\n * @param y      the trace metrics are measured on (smoothed, drift-removed)\n * @param peaks  frame indices of the maxima, ascending\n * @param t      time per frame, seconds\n */\nexport function peakMetrics(y, peaks, t, {\n  threshold = 0.30, baselinePct = 2,\n  baselineMode = 'global', localWinS = 0.4, localPct = 25,\n} = {}) {\n  const n = y.length;\n  const base = percentile(y, baselinePct);\n  const dt = (t && t.length > 1) ? (t[1] - t[0]) : 0.2;\n  /*\n   * LOCAL baseline: the foot this event rose from, not the floor of the\n   * recording.\n   *\n   * Taken as a low percentile of a short window centred on the trough before\n   * the peak, never the single lowest sample — one sample is an estimate of\n   * the noise, not of a level, and using it would make every amplitude a\n   * little too large by exactly one noise excursion.\n   *\n   * The trough is used rather than the onset because the onset is defined as\n   * a fraction of the amplitude, and the amplitude is what this is being\n   * measured for: anchoring one to the other would close the definition on\n   * itself. The trough is fixed by the trace alone, so the chain runs\n   * trough -> baseline -> amplitude -> threshold -> onset and never loops.\n   */\n  const halfW = Math.max(2, Math.round((localWinS / 2) / Math.max(dt, 1e-9)));\n  const localBase = (trough) => {\n    const a = Math.max(0, trough - halfW), b = Math.min(n, trough + halfW + 1);\n    return percentile(Float64Array.prototype.slice.call(y, a, b), localPct);\n  };\n  const at = (i) => (t && t[i] !== undefined ? t[i] : i * dt);\n  const out = [];\n  for (let k = 0; k < peaks.length; k++) {\n    const i = peaks[k];\n\n    // The trough between this peak and its neighbours bounds both searches.\n    let loBound = 0;\n    if (k > 0) {\n      let m = peaks[k - 1], mv = Infinity;\n      for (let j = peaks[k - 1]; j <= i; j++) if (y[j] < mv) { mv = y[j]; m = j; }\n      loBound = m;\n    }\n    /*\n     * The first peak has no preceding trough, so there is no foot to measure\n     * and it keeps the global baseline. Flagged rather than fudged: one peak\n     * per trace measured by a different rule is worth being able to find.\n     */\n    const localHere = baselineMode === 'local' && k > 0;\n    const myBase = localHere ? localBase(loBound) : base;\n    const amp = y[i] - myBase;\n    const thr = myBase + threshold * amp;\n    let hiBound = n - 1;\n    if (k < peaks.length - 1) {\n      let m = i, mv = Infinity;\n      for (let j = i; j <= peaks[k + 1]; j++) if (y[j] < mv) { mv = y[j]; m = j; }\n      hiBound = m;\n    }\n\n    let on = loBound, onFound = false;\n    for (let j = i - 1; j >= loBound; j--) {\n      if (y[j] <= thr) { on = j; onFound = true; break; }\n    }\n    let off = hiBound, truncated = true;\n    for (let j = i + 1; j <= hiBound; j++) {\n      if (y[j] <= thr) { off = j; truncated = false; break; }\n    }\n\n    out.push({\n      peakIndex: i,\n      peakT: at(i),\n      baseline: myBase,\n      baselineLocal: localHere,\n      amplitude: amp,\n      /*\n       * The part of the amplitude the measured times actually cover.\n       *\n       * Onset and offset are the `threshold` crossings, so a rise time spans\n       * 30→100% of the climb while `amplitude` spans 0→100%. A rate built\n       * from the two as they stand divides a height by the time taken to\n       * cover only part of it, and comes out about 1.43x steeper than any\n       * slope on the trace. This is that height restricted to the interval\n       * that was timed, so a rate made from it is a mean slope over exactly\n       * the stretch it was measured on.\n       *\n       * Derived from `threshold` rather than written as 0.7, so that if the\n       * crossing fraction ever moves the rates follow it instead of silently\n       * keeping a constant that no longer matches.\n       */\n      ampTraversed: amp * (1 - threshold),\n      value: y[i],\n      onIndex: on, offIndex: off,\n      onT: at(on), offT: at(off),\n      // Null rather than a number when the event was cut short, so a truncated\n      // peak cannot be averaged in by a caller that forgot to check the flag.\n      duration: truncated ? null : at(off) - at(on),\n      riseTime: onFound ? at(i) - at(on) : null,\n      decayTime: truncated ? null : at(off) - at(i),\n      truncated,\n      // Gaps to the neighbouring maxima; the first and last have only one.\n      prevInterval: k > 0 ? at(i) - at(peaks[k - 1]) : null,\n      nextInterval: k < peaks.length - 1 ? at(peaks[k + 1]) - at(i) : null,\n    });\n  }\n  return out;\n}\n\n/**\n * The full measurement pipeline for one trace.\n *\n * Detection is NOT done here. The peaks are handed in, because they are the\n * same peaks that built the components — measuring a different set would make\n * \"the anterior burst's peaks\" meaningless.\n */"},"buildActivityNetwork":{"file":"netbuilder.mjs","code":"/**\n * Build the activity graph from a peak table.\n *\n * @param peaks  [{peak_time, intensity, signal_name, frame_index, side}]\n * @returns { nodes, edges, order, components }\n */\nexport function buildActivityNetwork(peaks, { propTol = 0.5, symTol = 0.5 } = {}) {\n  const nodes = peaks.map((p, i) => ({\n    id: i,\n    t: Number(p.peak_time),\n    side: (p.side || sideFromSignal(p.signal_name) || '').toLowerCase(),\n    frame: Number(p.frame_index),\n    intensity: Number(p.intensity),\n    signal: p.signal_name,\n    seg: segFromSignal(p.signal_name),\n    // Carried through untouched so a measurement can be traced back to the\n    // component it belongs to. The graph never reads it.\n    metrics: p.metrics || null,\n  })).filter((n) => n.seg && (n.side === 'l' || n.side === 'r'));\n\n  // Insertion order, which decides component numbering. Cleanup mutates it.\n  let order = nodes.map((n) => n.id);\n  const byId = new Map(nodes.map((n) => [n.id, n]));\n  const edges = new Map();                    // \"u>v\" -> {u, v, type, dt}\n  const key = (u, v) => `${u}>${v}`;\n  const addEdge = (u, v, type, dt) => { edges.set(key(u, v), { u, v, type, dt }); };\n\n  /*\n   * Stable sort by peak time. pandas' sort_values is stable, so equal times\n   * keep file order, and the nested loops below then visit pairs in that\n   * order — which is what breaks ties among concurrent candidates.\n   */\n  const sorted = nodes.slice().sort((a, b) => (a.t - b.t) || (a.id - b.id));\n\n  // ---- propagation and concurrent links, same side, adjacent segments ----\n  const cand = [];\n  for (const a of sorted) {\n    for (const b of sorted) {\n      if (a.id === b.id || a.side !== b.side) continue;\n      if (Math.abs(segPosition(a.seg) - segPosition(b.seg)) !== 1) continue;\n      const dt = b.t - a.t;\n      const df = Math.abs(b.frame - a.frame);\n      if (Math.abs(dt) <= EPS) {\n        cand.push({ u: a.id, v: b.id, dt: 0, df, type: 'concurrent',\n          fwd: segPosition(a.seg) < segPosition(b.seg) });\n      } else if (dt > 0 && dt <= propTol + TOL_EPS) {\n        cand.push({ u: a.id, v: b.id, dt, df, type: 'propagation',\n          fwd: segPosition(a.seg) < segPosition(b.seg) });\n      }\n    }\n  }\n  // Stable sort by (|dt|, frame distance), ties keeping the order above.\n  cand.forEach((c, i) => { c._i = i; });\n  cand.sort((x, y) => (Math.abs(x.dt) - Math.abs(y.dt)) || (x.df - y.df) || (x._i - y._i));\n\n  /*\n   * At most one link per direction per node. `fwd` means the target sits\n   * further POSTERIOR than the source — it is a bucket for the constraint,\n   * not a claim about the direction of travel.\n   */\n  const fwdLink = new Map(), bwdLink = new Map();\n  for (const c of cand) {\n    if (c.fwd) {\n      if (fwdLink.has(c.u) || bwdLink.has(c.v)) continue;\n      fwdLink.set(c.u, c.v); bwdLink.set(c.v, c.u);\n    } else {\n      if (bwdLink.has(c.u) || fwdLink.has(c.v)) continue;\n      bwdLink.set(c.u, c.v); fwdLink.set(c.v, c.u);\n    }\n    addEdge(c.u, c.v, c.type, c.dt);\n  }\n\n  // ---- symmetry links: same segment, opposite sides, bidirectional ----\n  const addSymmetry = (list) => {\n    for (const a of list) {\n      for (const b of list) {\n        if (a.id === b.id || a.side === b.side || a.seg !== b.seg) continue;\n        const dt = Math.abs(b.t - a.t);\n        if (dt <= symTol + TOL_EPS) { addEdge(a.id, b.id, 'symmetry', dt); addEdge(b.id, a.id, 'symmetry', dt); }\n      }\n    }\n  };\n  addSymmetry(nodes);\n\n  // ---- duplicate cleanup, to a fixed point ----\n  cleanupDuplicates({ byId, order, edges, addEdge, key, propTol, symTol });\n\n  return { nodes: byId, order, edges, components: weakComponents(order, edges) };\n}\n\n/**\n * Remove components that hold two peaks of the same (segment, side).\n *\n * The earliest frame is kept; the rest are taken out, the links their removal\n * broke are repaired, and the removed peaks are rebuilt into components of\n * their own. Repeated until a pass finds nothing. Without this, two waves\n * overlapping in time merge into one component and the classifier sees a\n * single event with a contradictory direction.\n */"},"classifyComponents":{"file":"netbuilder.mjs","code":"/**\n * Classify every component, after analysis_window.analyze_component_flows_enhanced.\n *\n * The shape of it: a component is \"forward\" or \"backward\" only if its extreme\n * segments match a whole-animal pattern AND the propagation edges agree on a\n * direction AND they outnumber the concurrent ones AND it lasts over a second.\n * A component that matches the segment pattern but fails any of the other\n * three is a FULL BURST — that is the rule that makes full_burst mean\n * \"whole-animal extent without propagation\" rather than \"long event\".\n * Anything that fails the segment pattern is judged regionally instead,\n * against a4, giving the anterior and posterior classes.\n */\nexport function classifyComponents(net, { burstDuration = 1.0 } = {}) {\n  const { nodes, edges } = net;\n  const comps = net.components || weakComponents(net.order, edges);\n  const out = [];\n  comps.forEach((ids, i) => {\n    const compId = i + 1;\n    if (ids.length === 1) {\n      const n = nodes.get(ids[0]);\n      out.push({ id: compId, cls: 'single_node', segs: n ? [n.seg] : [],\n        nodes: ids, start: n ? n.seg : null, end: n ? n.seg : null,\n        direction: null, duration: 0, fwd: 0, bwd: 0, prop: 0, conc: 0 });\n      return;\n    }\n    const set = new Set(ids);\n    const segs = [...new Set(ids.map((id) => nodes.get(id).seg))]\n      .sort((a, b) => segPosition(a) - segPosition(b));\n    const times = ids.map((id) => nodes.get(id).t);\n    const duration = Math.max(...times) - Math.min(...times);\n    const sides = [...new Set(ids.map((id) => nodes.get(id).side))].sort();\n\n    /*\n     * A component inside ONE segment is not a burst.\n     *\n     * It used to fall through to the posterior/anterior tests and come out as\n     * a burst, because those only ask which half of the animal the segments\n     * lie in. On one RP3 recording four of seven \"posterior bursts\" were two\n     * peaks in a single hemisegment pair with no propagation links at all —\n     * a count that read as synchronous posterior activity and was nothing of\n     * the kind. Spanning no second segment, such a component supports no claim\n     * about extent or direction, so it is named for what it is and kept out of\n     * the event list, exactly as an isolated peak already was.\n     *\n     * Only the two sides of one segment can join without a second segment —\n     * no edge links two peaks of the same segment on the same side — so a\n     * multi-node single-segment component is bilateral by construction.\n     */\n    if (segs.length === 1) {\n      out.push({ id: compId, cls: 'single_segment', segs, nodes: ids,\n        start: segs[0], end: segs[0], direction: null, duration,\n        fwd: 0, bwd: 0, prop: 0, conc: 0,\n        t0: Math.min(...times), t1: Math.max(...times), sides });\n      return;\n    }\n\n    let fwd = 0, bwd = 0, prop = 0, conc = 0;\n    for (const e of edges.values()) {\n      if (!set.has(e.u) || !set.has(e.v)) continue;\n      if (e.type === 'propagation') prop++;\n      else if (e.type === 'concurrent') conc++;\n      if (e.type !== 'propagation') continue;\n      const pu = segPosition(nodes.get(e.u).seg), pv = segPosition(nodes.get(e.v).seg);\n      if (pu > pv) fwd++; else if (pu < pv) bwd++;\n    }\n    const direction = fwd > bwd ? 'forward' : (bwd > fwd ? 'backward' : 'concurrent');\n\n    const startSeg = segs[segs.length - 1];     // most posterior\n    const endSeg = segs[0];                     // most anterior\n    const fwdPat = FWD_STARTS.includes(startSeg) && FWD_ENDS.includes(endSeg);\n    const bwdPat = BWD_STARTS.includes(endSeg) && BWD_ENDS.includes(startSeg);\n    const moreProp = prop > conc;\n    const longEnough = duration > burstDuration;\n\n    const a4 = segPosition('a4');\n    const posns = segs.map(segPosition);\n    const posterior = posns.length > 0 && Math.min(...posns) >= a4;\n    const anterior = posns.length > 0 && Math.max(...posns) <= a4;\n\n    let cls = null, routeStart = startSeg, routeEnd = endSeg;\n    if (direction === 'forward' && fwdPat) {\n      cls = (fwd > bwd && moreProp && longEnough) ? 'forward' : 'full_burst';\n    } else if (direction === 'backward' && bwdPat) {\n      routeStart = endSeg; routeEnd = startSeg;\n      cls = (bwd > fwd && moreProp && longEnough) ? 'backward' : 'full_burst';\n    } else if (direction === 'concurrent' && (fwdPat || bwdPat)) {\n      cls = 'full_burst';\n    } else if ((direction === 'forward' && bwdPat) || (direction === 'backward' && fwdPat)) {\n      cls = 'full_burst';\n    } else if (posterior) {\n      if (direction === 'forward') {\n        cls = (fwd > bwd && moreProp && longEnough) ? 'posterior_propagation_forward' : 'posterior_burst';\n      } else if (direction === 'backward') {\n        cls = (bwd > fwd && moreProp && longEnough) ? 'posterior_propagation_backward' : 'posterior_burst';\n      } else cls = 'posterior_burst';\n    } else if (anterior) {\n      if (direction === 'forward') {\n        cls = (fwd > bwd && moreProp && longEnough) ? 'anterior_propagation_forward' : 'anterior_burst';\n      } else if (direction === 'backward') {\n        cls = (bwd > fwd && moreProp && longEnough) ? 'anterior_propagation_backward' : 'anterior_burst';\n      } else cls = 'anterior_burst';\n    } else cls = 'unclassified';\n\n    out.push({ id: compId, cls, segs, nodes: ids, start: routeStart, end: routeEnd,\n      direction, duration, fwd, bwd, prop, conc,\n      t0: Math.min(...times), t1: Math.max(...times), sides });\n  });\n  return out;\n}\n\n/** Her class names in the page's display vocabulary — the same ten classes. */"},"componentAsymmetry":{"file":"netbuilder.mjs","code":"/**\n * Bilateral asymmetry of a component, on the same four criteria the chain\n * measure uses — but computed from the component itself.\n *\n * This is the better place for the measurement, and it is the reason the\n * network builder is worth having beyond parity. A component already contains\n * both sides, paired segment by segment through the symmetry links, so\n * \"present on one side only\" is read off the membership rather than inferred\n * by going back to the traces and asking whether the other side crossed a\n * threshold. Amplitude uses the peak intensities the detector already\n * measured, so there is no second normalisation to argue about.\n */\nexport function componentAsymmetry(comp, nodes,\n  { asymLag = 0.5, asymAmp = 0.30, asymExtent = 2 } = {}, allow = () => true,\n  rescued = null) {\n  const L = new Map(), R = new Map();\n  for (const id of comp.nodes) {\n    const n = nodes.get(id);\n    // Segments outside the trusted range leave the test entirely — they are\n    // not counted as missing on either side, which would itself be an\n    // asymmetry. A component built only from excluded segments therefore has\n    // nothing to compare and comes out symmetric.\n    if (!allow(n.seg)) continue;\n    const m = n.side === 'l' ? L : R;\n    // If a side has several peaks in one segment, the earliest is the one the\n    // wave arrived with; the later ones belong to whatever follows.\n    if (!m.has(n.seg) || n.t < m.get(n.seg).t) m.set(n.seg, n);\n  }\n  const all = [...new Set([...L.keys(), ...R.keys()])];\n  let nMissing = 0, missL = 0, missR = 0, maxLag = 0, maxAmp = 0, nWeak = 0;\n  const segs = [];\n  for (const s of all) {\n    let a = L.get(s), b = R.get(s);\n    /*\n     * A rescued maximum stands in for the missing side.\n     *\n     * It then goes through the SAME lag and amplitude tests as a detected\n     * peak, because once a time and an intensity exist there is no reason to\n     * measure it differently — the only thing that distinguishes it is that\n     * the detector did not find it on its own, and that is what the `weak`\n     * criterion records. The segment stops counting as unilateral: absent and\n     * faint are different findings and sharing one count would hide exactly\n     * the distinction the rescue was added to draw.\n     */\n    if (rescued && (!a || !b)) {\n      const want = a ? 'r' : 'l';\n      const got = rescued.get(`${comp.id}|${s}|${want}`);\n      if (got) {\n        const stand = { t: got.t, intensity: got.intensity, seg: s, side: want, weak: true };\n        if (want === 'r') b = stand; else a = stand;\n        nWeak++;\n        segs.push(s);\n      }\n    }\n    if (!a || !b) { nMissing++; if (a) missL++; else missR++; segs.push(s); continue; }\n    const lag = b.t - a.t;\n    if (Math.abs(lag) > Math.abs(maxLag)) maxLag = lag;\n    const den = Math.max(Math.abs(a.intensity), Math.abs(b.intensity));\n    const amp = den > 0 ? (a.intensity - b.intensity) / den : 0;\n    if (Math.abs(amp) > Math.abs(maxAmp)) maxAmp = amp;\n    if (Math.abs(lag) > asymLag || Math.abs(amp) > asymAmp) segs.push(s);\n  }\n  const extentDiff = L.size - R.size;\n  const reasons = [];\n  if (nMissing > 0) reasons.push('unilateral');\n  if (nWeak > 0) reasons.push('weak');\n  if (Math.abs(maxLag) > asymLag) reasons.push('lag');\n  if (Math.abs(maxAmp) > asymAmp) reasons.push('amplitude');\n  if (Math.abs(extentDiff) >= asymExtent) reasons.push('extent');\n  const sides = [];\n  if (nMissing > 0) sides.push(missL > missR ? 'L' : (missR > missL ? 'R' : 'mixed'));\n  if (Math.abs(maxLag) > asymLag) sides.push(maxLag > 0 ? 'L' : 'R');\n  if (Math.abs(maxAmp) > asymAmp) sides.push(maxAmp > 0 ? 'L' : 'R');\n  if (Math.abs(extentDiff) >= asymExtent) sides.push(extentDiff > 0 ? 'L' : 'R');\n  const uniq = [...new Set(sides)];\n  return {\n    any: reasons.length > 0, reasons, nWeak,\n    side: uniq.length === 1 ? uniq[0] : (uniq.length ? 'mixed' : null),\n    nMissing, missingSide: nMissing ? (missL > missR ? 'L' : (missR > missL ? 'R' : 'mixed')) : null,\n    maxLag, maxAmp, extL: L.size, extR: R.size, extentDiff,\n    segs: segs.slice().sort((a, b) => segPosition(a) - segPosition(b)),\n  };\n}"},"asymSegFilter":{"file":"events.mjs","code":"/**\n * Which segments the asymmetry tests may use.\n *\n * `maxSeg` names the most POSTERIOR segment still included; everything\n * anterior of it is in. Ordering is along the body axis (segPosition), not the\n * order the columns happened to arrive in, so T2 is anterior of A1 whether or\n * not the recording contains a thorax.\n *\n * An unknown or empty name means no restriction, which is the only safe way to\n * fail: dropping every segment instead would turn the whole recording\n * symmetric, and that looks exactly like a result.\n */\nexport function asymSegFilter(segNames, maxSeg) {\n  const names = (segNames || []).map((x) => String(x).toLowerCase());\n  const want = String(maxSeg || '').toLowerCase().trim();\n  if (!want || !names.includes(want)) {\n    return { on: false, nameOk: () => true, idxOk: () => true, included: names, label: null };\n  }\n  const cut = segPosition(want);\n  const nameOk = (nm) => segPosition(String(nm).toLowerCase()) <= cut;\n  const included = names.filter(nameOk);\n  const up = (x) => String(x).toUpperCase();\n  return {\n    on: true,\n    nameOk,\n    idxOk: (i) => (names[i] === undefined ? false : nameOk(names[i])),\n    included,\n    label: included.length > 1\n      ? `${up(included[0])}\\u2013${up(included[included.length - 1])}`\n      : up(included[0] || want),\n  };\n}"},"countsByType":{"file":"events.mjs","code":"export function countsByType(events, types) {\n  const counts = {};\n  for (const t of types) counts[t] = 0;\n  let n = 0;\n  for (const e of events) {\n    if (!(e.type in counts)) continue;\n    counts[e.type]++; n++;\n  }\n  const pct = {};\n  for (const t of types) pct[t] = n > 0 ? (100 * counts[t]) / n : 0;\n  return { counts, pct, n };\n}\n\n/**\n * Transition matrix pooled over several recordings.\n *\n * Summed per recording rather than concatenated, so the last event of one prep\n * never appears to be followed by the first event of the next — that boundary\n * transition is an artefact of file order and nothing else.\n */"},"transitionMatrixPooled":{"file":"events.mjs","code":"/**\n * Transition matrix pooled over several recordings.\n *\n * Summed per recording rather than concatenated, so the last event of one prep\n * never appears to be followed by the first event of the next — that boundary\n * transition is an artefact of file order and nothing else.\n */\nexport function transitionMatrixPooled(sequences, types) {\n  const n = types.length;\n  const M = Array.from({ length: n }, () => new Array(n).fill(0));\n  let total = 0;\n  for (const seq of sequences) {\n    const one = transitionMatrix(seq, types);\n    for (let i = 0; i < n; i++) for (let j = 0; j < n; j++) M[i][j] += one.counts[i][j];\n    total += one.total;\n  }\n  const P = M.map((row) => {\n    const s = row.reduce((x, y) => x + y, 0);\n    return row.map((v) => (s ? v / s : 0));\n  });\n  return { counts: M, probs: P, total, types };\n}"},"asymmetryChance":{"file":"events.mjs","code":"/**\n * What fraction of events would carry an asymmetry BY CHANCE alone.\n *\n * Without this the cross-tabulation is unreadable: at one asymmetry every few\n * seconds, almost every event overlaps one whatever the circuit is doing, and\n * \"93% of anterior bursts were asymmetric\" says more about the asymmetry rate\n * than about anterior bursts. The asymmetry times are circularly shifted by a\n * random offset — which preserves their number and their interval structure\n * but destroys any alignment to the chain — and the tagging is redone.\n */\nexport function asymmetryChance(chainEvs, asymEvs, types, p = DEFAULT_PARAMS,\n  { reps = 25, seed = 12345 } = {}) {\n  const out = {};\n  for (const t of types) out[t] = 0;\n  if (!asymEvs.length || !chainEvs.length) return out;\n  const t0 = Math.min(...asymEvs.map((e) => e.t0), ...chainEvs.map((e) => e.t0));\n  const t1 = Math.max(...asymEvs.map((e) => e.t0), ...chainEvs.map((e) => e.t1 ?? e.t0));\n  const span = Math.max(t1 - t0, 1e-9);\n  let s = seed >>> 0;\n  const rnd = () => { s = (s * 1664525 + 1013904223) >>> 0; return s / 4294967296; };\n  const tally = {};\n  for (const t of types) tally[t] = { with: 0, n: 0 };\n  for (let r = 0; r < reps; r++) {\n    const off = rnd() * span;\n    const shifted = asymEvs.map((e) => ({ ...e, t0: t0 + (((e.t0 - t0) + off) % span) }))\n      .sort((a, b) => a.t0 - b.t0);\n    const copy = chainEvs.map((e) => ({ ...e }));\n    const c = tagAsymmetry(copy, shifted, types, p);\n    for (const t of types) { tally[t].with += c[t].with; tally[t].n += c[t].with + c[t].without; }\n  }\n  for (const t of types) out[t] = tally[t].n > 0 ? tally[t].with / tally[t].n : NaN;\n  return out;\n}"},"bleachFraction":{"file":"events.mjs","code":"export function bleachFraction(x) {\n  const k = Math.max(1, Math.round(x.length / 10));\n  const a = evPercentile(x.subarray(0, k), 20);\n  const b = evPercentile(x.subarray(x.length - k), 20);\n  return a > 0 ? (a - b) / a : NaN;\n}\n\n/**\n * `fps` supplies a time base for files that carry no time column — the ImageJ\n * multi-ROI exports are one row per frame and nothing else. `dff` converts raw\n * intensity to a bleaching-corrected dF/F0 on the way in.\n */"},"pmWilcoxon":{"file":"ui.mjs","code":"/**\n * Wilcoxon signed-rank, for the per-recording comparison.\n *\n * The recordings are the SAME on both sides of this comparison — each\n * contributes a median to A and a median to B — so the pairing is real and\n * throwing it away for an unpaired test would discard most of the power. Each\n * animal is its own control.\n *\n * Exact by enumeration up to 15 pairs, normal approximation above. With eight\n * recordings the normal approximation is poor, and an exact test over 2^8 sign\n * assignments costs nothing; approximating here to save 256 iterations would\n * be a worse p-value for no reason. Note the floor: with n pairs the smallest\n * achievable two-sided p is 2/2^n, so eight recordings cannot go below 0.0078\n * however cleanly they separate.\n */\nfunction pmWilcoxon(pairs) {\n  const d = pairs.map(([a, b]) => a - b).filter((x) => Number.isFinite(x) && x !== 0);\n  const n = d.length;\n  if (n < 5) return null;                    // below this nothing can reach 0.05\n  const abs = d.map((x, i) => [Math.abs(x), i]).sort((p1, p2) => p1[0] - p2[0]);\n  const rank = new Array(n);\n  let tieSum = 0;\n  for (let i = 0; i < n;) {\n    let j = i;\n    while (j + 1 < n && abs[j + 1][0] === abs[i][0]) j++;\n    const r = (i + j) / 2 + 1;\n    for (let k = i; k <= j; k++) rank[abs[k][1]] = r;\n    const t = j - i + 1;\n    if (t > 1) tieSum += t * t * t - t;\n    i = j + 1;\n  }\n  let wPlus = 0;\n  for (let i = 0; i < n; i++) if (d[i] > 0) wPlus += rank[i];\n  const total = (n * (n + 1)) / 2;\n  const stat = Math.min(wPlus, total - wPlus);\n\n  if (n <= 15) {\n    let atOrBelow = 0;\n    const combos = 1 << n;\n    for (let m = 0; m < combos; m++) {\n      let w = 0;\n      for (let i = 0; i < n; i++) if (m & (1 << i)) w += rank[i];\n      if (Math.min(w, total - w) <= stat) atOrBelow++;\n    }\n    return { w: stat, n, p: Math.min(1, atOrBelow / combos), exact: true };\n  }\n  const mu = total / 2;\n  const sd = Math.sqrt((n * (n + 1) * (2 * n + 1)) / 24 - tieSum / 48);\n  if (!(sd > 0)) return null;\n  const z = (Math.abs(wPlus - mu) - 0.5) / sd;\n  const t = 1 / (1 + 0.3275911 * (z / Math.SQRT2));\n  const erf = 1 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t\n    - 0.284496736) * t + 0.254829592) * t * Math.exp(-(z / Math.SQRT2) * (z / Math.SQRT2));\n  return { w: stat, n, p: Math.max(0, Math.min(1, 1 - erf)), exact: false };\n}\n\n/** Tie-averaged ranks, for Spearman. */"},"pmMannWhitney":{"file":"ui.mjs","code":"/**\n * Mann-Whitney U, normal approximation with a tie correction.\n *\n * Reported for the POOLED comparison only, and labelled as what it is. Peaks\n * within one animal are not independent observations: a recording with ninety\n * peaks contributes ninety rows and dominates the test, so this p-value\n * answers \"do these two piles of peaks differ\", not \"do these two kinds of\n * event differ in larvae\". The per-recording summary beside it is the\n * comparison that generalises, and with eight recordings it is the one worth\n * reporting.\n */\nfunction pmMannWhitney(x, y) {\n  const a = x.filter(Number.isFinite), b = y.filter(Number.isFinite);\n  const n1 = a.length, n2 = b.length;\n  if (n1 < 3 || n2 < 3) return null;\n  const all = a.map((v) => [v, 0]).concat(b.map((v) => [v, 1])).sort((p, q) => p[0] - q[0]);\n  const rank = new Array(all.length);\n  let tieSum = 0;\n  for (let i = 0; i < all.length;) {\n    let j = i;\n    while (j + 1 < all.length && all[j + 1][0] === all[i][0]) j++;\n    const r = (i + j) / 2 + 1;\n    for (let k = i; k <= j; k++) rank[k] = r;\n    const t = j - i + 1;\n    if (t > 1) tieSum += t * t * t - t;\n    i = j + 1;\n  }\n  let r1 = 0;\n  for (let i = 0; i < all.length; i++) if (all[i][1] === 0) r1 += rank[i];\n  const u1 = r1 - (n1 * (n1 + 1)) / 2;\n  const u = Math.min(u1, n1 * n2 - u1);\n  const mu = (n1 * n2) / 2;\n  const N = n1 + n2;\n  const sd = Math.sqrt((n1 * n2 / 12) * ((N + 1) - tieSum / (N * (N - 1))));\n  if (!(sd > 0)) return null;\n  const z = (Math.abs(u - mu) - 0.5) / sd;\n  // Two-sided normal tail, Abramowitz & Stegun 7.1.26\n  const t = 1 / (1 + 0.3275911 * (z / Math.SQRT2));\n  const erf = 1 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t\n    - 0.284496736) * t + 0.254829592) * t * Math.exp(-(z / Math.SQRT2) * (z / Math.SQRT2));\n  return { u, z, p: Math.max(0, Math.min(1, 1 - erf)), n1, n2 };\n}\n\n/**\n * Wilcoxon signed-rank, for the per-recording comparison.\n *\n * The recordings are the SAME on both sides of this comparison — each\n * contributes a median to A and a median to B — so the pairing is real and\n * throwing it away for an unpaired test would discard most of the power. Each\n * animal is its own control.\n *\n * Exact by enumeration up to 15 pairs, normal approximation above. With eight\n * recordings the normal approximation is poor, and an exact test over 2^8 sign\n * assignments costs nothing; approximating here to save 256 iterations would\n * be a worse p-value for no reason. Note the floor: with n pairs the smallest\n * achievable two-sided p is 2/2^n, so eight recordings cannot go below 0.0078\n * however cleanly they separate.\n */"},"pmSpearman":{"file":"ui.mjs","code":"/**\n * Spearman's rho — Pearson on ranks, so monotone rather than linear.\n *\n * The question along the body is whether a metric rises or falls segment by\n * segment, not whether it does so in a straight line; a metric that climbs\n * steeply then levels off is still a gradient. Rank correlation says that and\n * a linear fit would understate it.\n */\nfunction pmSpearman(xs, ys) {\n  const n = xs.length;\n  if (n < 3) return NaN;\n  const rx = pmRanks(xs), ry = pmRanks(ys);\n  const mx = rx.reduce((a, b) => a + b, 0) / n;\n  const my = ry.reduce((a, b) => a + b, 0) / n;\n  let sxy = 0, sxx = 0, syy = 0;\n  for (let i = 0; i < n; i++) {\n    const dx = rx[i] - mx, dy = ry[i] - my;\n    sxy += dx * dy; sxx += dx * dx; syy += dy * dy;\n  }\n  return (sxx > 0 && syy > 0) ? sxy / Math.sqrt(sxx * syy) : NaN;\n}\n\n/**\n * The tab's own tables, redrawn onto a canvas so the PDF can carry them.\n *\n * Read back out of the DOM rather than rebuilt from the data. The tables on\n * screen are already the product of every filter, exclusion and unit choice in\n * play; regenerating them for the export would be a second implementation of\n * all of that, free to disagree with the first. Reading the rendered table\n * guarantees the sheet and the screen say the same thing.\n */"},"buildMethodsBlocks":{"file":"ui.mjs","code":"/**\n * A methods section written from the settings that were actually used.\n *\n * Every sentence is derived from the live parameters. Nothing here is a fixed\n * string describing what the page \"normally\" does, because the first time\n * someone changed a setting that string would start lying — and a methods\n * section is the one piece of text where being quietly wrong is worst.\n *\n * The parity claims in particular are COMPUTED. The calcium pipeline\n * reproduces the lab's Python only under a particular combination; switch the\n * noise estimator, the amplitude baseline or the units and it no longer does,\n * so the text works out which departures apply and names them rather than\n * carrying a claim that was true when it was written.\n */\nfunction buildMethodsBlocks(a) {\n  const P = (a && a.params) || DEFAULT_PARAMS;\n  const n = (x, d = 2) => (Number.isFinite(x) ? String(Number(x.toFixed(d))) : '—');\n  const nRec = evRecs.length || 1;\n  const segs = (a && a.segNames) || [];\n  const fps = (a && a.fps) || Number($('ev-fps').value) || 5;\n  const frames = a && a.t ? a.t.length : 0;\n  const dff = !!(a && a.dff);\n  const pctUnits = !!(a && a.dffPercent);\n  const dffWin = Number($('ev-dffwin').value) || 60;\n  const recS = frames && fps ? frames / fps : 0;\n  const globalF0 = dffWin >= recS && recS > 0;\n  const unit = dff ? (pctUnits ? 'per cent ΔF/F₀' : 'ΔF/F₀') : 'raw ROI intensity';\n\n  // Smoothing width stated in frames whatever unit it was entered in, since\n  // that is the number a reader can reproduce.\n  const sigFrames = P.gaussOn\n    ? (P.sigmaUnit === 'frames' ? P.gaussSigma\n      : P.sigmaUnit === 'seconds' ? P.gaussSigma * fps\n        : (P.gaussSigma / 1000) * (frames || 1))\n    : 0;\n  const noiseName = P.noiseEst === 'mad' ? '1.4826 × median absolute deviation' : 'standard deviation';\n  const promMult = (P.sensitivity || 10) / 20;\n  const localBase = P.baselineMode === 'local';\n  const net = P.chainer === 'network';\n  const excluded = [...asymExcludedSet()];\n\n  // Which departures from the lab's Python apply, worked out rather than\n  // assumed. An empty list is itself a statement worth printing.\n  const departures = [];\n  if (P.noiseEst === 'mad') departures.push('the prominence threshold is built on a robust (MAD) noise estimate rather than the standard deviation');\n  if (localBase) departures.push('amplitudes are measured from each event’s own foot rather than from the 2nd percentile of the whole trace');\n  if (dff) departures.push(`traces were converted to ${unit} before analysis`);\n  if (Number.isFinite(P.asymRescue) && P.asymRescue < 1) departures.push(`contralateral maxima down to ${n(P.asymRescue)} of the detection threshold were accepted as weak partners`);\n  if (!P.alsOn) departures.push('asymmetric-least-squares drift removal was not applied');\n\n  const blocks = [];\n  blocks.push({ kind: 'note', text: 'Generated from the settings in use when this report was exported. It is a draft: check every value against your own record before submission, and delete anything your experiment did not do.' });\n\n  blocks.push({ kind: 'h', text: 'Acquisition and import' });\n  blocks.push({ kind: 'p', text: `${nRec} recording${nRec === 1 ? '' : 's'} of ${segs.length} segment${segs.length === 1 ? '' : 's'} (${segs.join(', ')}), left and right regions of interest, were analysed at ${n(fps, 3)} frames per second${recS ? ` (${n(recS, 0)} s per recording)` : ''}.` });\n  blocks.push({ kind: 'p', text: dff\n    ? `Fluorescence was expressed as ΔF/F₀${pctUnits ? ' in per cent' : ''}, with F₀ taken as the 10th percentile of ${globalF0 ? 'the whole trace' : `a ${n(dffWin, 0)} s rolling window`}. ${globalF0 ? 'A whole-trace baseline was used so that amplitudes remain comparable between segments; a rolling window adapts to each trace’s own activity and would partly cancel a gradient along the body.' : 'A rolling window corrects for bleaching, at the cost of compressing differences in activity level between segments.'}`\n    : 'Analysis was performed on raw region-of-interest intensity. Amplitudes are therefore in camera units and are not directly comparable between segments, whose resting brightness differs.' });\n\n  blocks.push({ kind: 'h', text: 'Preprocessing and peak detection' });\n  blocks.push({ kind: 'p', text: `${P.gaussOn ? `Traces were smoothed with a Gaussian kernel of σ = ${n(sigFrames, 2)} frames (${n(sigFrames / fps, 2)} s). ` : 'No smoothing was applied. '}${P.alsOn ? `Slow drift was removed by asymmetric least squares (λ = ${P.alsLam}, p = ${P.alsP}, ${P.alsIters} iterations). ` : 'Drift was not removed. '}Peaks were detected on the resulting trace with a prominence threshold of ${n(promMult, 2)} × the ${noiseName} of that trace, computed per trace and so per segment and side. Segments whose signal range fell below ${n(P.minRange, 3)} were treated as silent and excluded.` });\n\n  blocks.push({ kind: 'h', text: 'Peak measurement' });\n  blocks.push({ kind: 'p', text: `Amplitude was measured as the value at the maximum minus ${localBase ? 'a local baseline, taken as the 25th percentile of a 0.4 s window centred on the trough preceding the peak' : 'the 2nd percentile of the whole trace'}. Onset and offset were the 30 per cent crossings either side of the maximum, bounded by the minima between neighbouring peaks. Rise and decay times therefore span 30–100 per cent of the transient, duration is the width at 30 per cent of peak height, and rise and fall rates divide the 30–100 per cent amplitude by the corresponding time. A peak whose signal had not returned to the 30 per cent level before the following event was flagged truncated and excluded from duration, decay and fall-rate statistics.` });\n  if (localBase) blocks.push({ kind: 'p', text: 'The first peak of each trace has no preceding trough and retains the whole-trace baseline.' });\n\n  blocks.push({ kind: 'h', text: 'Event grouping' });\n  blocks.push({ kind: 'p', text: net\n    ? `Peaks were assembled into events as connected components of a graph in which peaks in adjacent segments on the same side were linked when separated by no more than ${n(P.propTol)} s, and left and right peaks within a segment were linked when separated by no more than ${n(P.symTol)} s. Components shorter than ${n(P.burstDuration ?? 1)} s were not classified as propagations. Components were then labelled by the direction and extent of their constituent links.`\n    : `Peaks were chained into events across segments on burst onset, with a maximum onset lag of ${n(P.maxLag)} s between adjacent segments.` });\n\n  /*\n   * The classification rules, written out rather than named.\n   *\n   * \"Ten classes, direction x extent\" tells a reader nothing they can check or\n   * reproduce. The conditions are what the page actually applies, and they are\n   * worth stating in full because several of them interact: a component can\n   * satisfy the direction test and still be called a burst for failing the\n   * duration one.\n   */\n  blocks.push({ kind: 'h', text: 'Event classification' });\n  if (net) {\n    blocks.push({ kind: 'p', text: `Each component was labelled from three `\n      + `properties: the DIRECTION of its propagation links (forward where more `\n      + `links ran anteriorly than posteriorly, backward where more ran `\n      + `posteriorly, concurrent where the two were equal); its EXTENT, as the `\n      + `most anterior and most posterior segments it reached; and its `\n      + `DURATION, the time from its first peak to its last.` });\n    blocks.push({ kind: 'p', text: `A component qualified as a travelling wave `\n      + `only if all four of the following held: its extreme segments matched a `\n      + `whole-animal route (posterior A5\\u2013A8 to anterior A1\\u2013T1 for `\n      + `forward, the reverse for backward); its propagation links agreed on a `\n      + `direction; those links outnumbered the concurrent ones; and it lasted `\n      + `longer than ${n(P.burstDuration ?? 1)} s. Failing any of them, a `\n      + `component spanning that route was called a full burst \\u2014 `\n      + `synchronous activity across the animal rather than a wave crossing it.` });\n    blocks.push({ kind: 'p', text: `Components not spanning the whole animal `\n      + `were assigned by which half they occupied, split at A4: those confined `\n      + `to A4 and posterior, and those confined to A4 and anterior. Within `\n      + `each half the same direction and duration tests applied, giving a `\n      + `forward or backward propagation where they were met and a burst where `\n      + `they were not. A component meeting none of these descriptions was left `\n      + `unclassified.` });\n  blocks.push({ kind: 'p', text: `A component confined to a SINGLE segment was `\n    + `not classified as an event at all. Spanning no second segment it `\n    + `supports no claim about direction or extent, so such components were `\n    + `counted separately as single-segment activity, divided into those with `\n    + `one side present and those with both. They are reported in the counts `\n    + `table and excluded from event rates and from the asymmetry denominator.` });\n    if (evScheme === 'fine') {\n      blocks.push({ kind: 'p', text: `Counts are reported under the ten-class `\n        + `scheme, which keeps those labels separate: forward and backward `\n        + `propagation, anterior and posterior propagation each in both `\n        + `directions, full burst, anterior burst, posterior burst, and `\n        + `unclassified. Asymmetry is reported alongside them and is not `\n        + `mutually exclusive with them, being measured from the left\\u2013right `\n        + `difference within an event rather than from its route.` });\n    } else {\n      blocks.push({ kind: 'p', text: `Counts are reported under the five-class `\n        + `scheme, which pools the directional labels into waves, bursts and `\n        + `asymmetry. The same events underlie both schemes; only the labelling `\n        + `differs, and nothing is re-detected when it is changed.` });\n    }\n  } else {\n    blocks.push({ kind: 'p', text: `Chains were labelled by the slope of burst `\n      + `onset against segment position: a chain counted as propagating when `\n      + `onset advanced by more than ${n(COMPOSITION_PARAMS.propSlope, 2)} s per `\n      + `segment and the fit to segment index reached an R\\u00b2 of `\n      + `${n(COMPOSITION_PARAMS.propR2, 2)}, and as synchronous otherwise. `\n      + `Direction followed the sign of the slope, and extent followed the `\n      + `segments the chain covered.` });\n  }\n\n  blocks.push({ kind: 'h', text: 'Bilateral asymmetry' });\n  blocks.push({ kind: 'p', text: `An event was counted asymmetric if any of the following applied within ${P.asymSegMax ? `segment ${String(P.asymSegMax).toUpperCase()} and anterior of it` : 'any segment'}: a segment active on one side only; an interhemispheric onset difference exceeding ${n(P.asymLag)} s; a peak amplitude difference exceeding ${n(P.asymAmp)} of the larger side; or a difference of at least ${P.asymExtent} segments in how far the two sides reached. The criteria are independent and a single event may meet several, so criterion counts are reported as firings rather than as a share of events.${excluded.length ? ` Events classified as ${excluded.join(', ')} were excluded from the asymmetry analysis and removed from its denominator.` : ''}` });\n\n  blocks.push({ kind: 'h', text: 'Statistics' });\n  blocks.push({ kind: 'p', text: 'The recording was the unit of analysis throughout: peaks within one preparation are not independent, so per-recording medians were compared rather than pooled peaks. Paired comparisons used the exact Wilcoxon signed-rank test by enumeration of sign assignments; gradients along the body were tested as Spearman correlations computed within each recording and then tested against zero. With n paired recordings no exact two-sided p can fall below 2/2^n, which is the floor on significance for a set of this size.' });\n\n  blocks.push({ kind: 'h', text: 'Relationship to the laboratory Python pipeline' });\n  blocks.push({ kind: 'p', text: departures.length\n    ? `The following settings depart from that pipeline, so results are not directly comparable with it: ${departures.join('; ')}.`\n    : 'Detection and measurement reproduce the laboratory’s Python pipeline: the same smoothing, the same drift removal, a prominence threshold of the same multiple of the trace standard deviation, and the same whole-trace percentile baseline with 30 per cent crossings.' });\n\n  /*\n   * The dataset's own numbers, kept in their own section so they can be moved\n   * or dropped: they describe this set of recordings under these settings, not\n   * the method, and they go stale the moment either changes.\n   */\n  const tags = (a && a.peakTags) || [];\n  const withM = tags.filter((g) => g.m);\n  const truncN = withM.filter((g) => g.m.truncated).length;\n  const evN = (a && a.fineEvents ? a.fineEvents.length : (a && a.events ? a.events.length : 0));\n  if (withM.length) {\n    blocks.push({ kind: 'h', text: 'This dataset' });\n    blocks.push({ kind: 'p', text: `In the recording shown, ${withM.length} peaks were measured and `\n      + `${evN} events classified. ${truncN} of ${withM.length} peaks `\n      + `(${Math.round(100 * truncN / withM.length)} per cent) were flagged truncated and are `\n      + `excluded from duration, decay and fall-rate statistics.` });\n  }\n\n  blocks.push({ kind: 'h', text: 'Parameters' });\n  blocks.push({ kind: 'kv', rows: [\n    ['frame rate', `${n(fps, 3)} fps`],\n    ['units', unit],\n    ...(dff ? [['F\\u2080 window', globalF0 ? 'whole trace' : `${n(dffWin, 0)} s rolling`]] : []),\n    /*\n     * Both the resolved width and the setting that produced it.\n     *\n     * Under the 'relative' unit the control holds a thousandth of the\n     * recording length, so the resolved figure cannot be typed back in: the\n     * same 0.2 gives 0.26 frames on a 1300-frame recording and 0.81 on a\n     * 4060-frame one. A table meant for reproducing an analysis has to carry\n     * what was entered, not only what it came to.\n     */\n    ['Gaussian \\u03c3', P.gaussOn\n      ? `${n(sigFrames, 2)} frames  (entered ${n(P.gaussSigma, 3)}, `\n        + `${P.sigmaUnit || 'relative'})`\n      : 'off'],\n    ['ALS drift', P.alsOn ? `\\u03bb=${P.alsLam}, p=${P.alsP}, ${P.alsIters} iterations` : 'off'],\n    ['noise estimate', P.noiseEst === 'mad' ? 'MAD (robust)' : 'standard deviation'],\n    ['prominence', `${n(promMult, 2)} \\u00d7 \\u03c3 of each trace`],\n    ['minRange', n(P.minRange, 3)],\n    ['amplitude baseline', localBase ? 'local (event foot)' : 'global (2nd percentile)'],\n    ['onset / offset', '30 per cent crossings'],\n    ['grouping', 'network components'],\n    ['propTol', `${n(P.propTol)} s`],\n    ['symTol', `${n(P.symTol)} s`],\n    ['burst <', `${n(P.burstDuration ?? 1)} s`],\n    ['asymLag', `${n(P.asymLag)} s`],\n    ['asymAmp', `${n(P.asymAmp)} \\u00d7 larger side`],\n    ['asymExtent', `${P.asymExtent} segments`],\n    ['asymRescue', Number.isFinite(P.asymRescue) && P.asymRescue < 1\n      ? `${n(P.asymRescue)} \\u00d7 threshold` : 'off'],\n    ['asym segments', P.asymSegMax ? `${String(P.asymSegMax).toUpperCase()} and anterior` : 'all'],\n    ...(excluded.length ? [['classes excluded', excluded.join(', ')]] : []),\n  ] });\n\n  return blocks;\n}\n\n/**\n * One PDF holding every loaded recording, then the group.\n *\n * The single-figure export captures what is on screen, which is one recording.\n * This walks the whole set: each recording is selected, re-analysed under the\n * CURRENT parameters and captured, and the group figures follow at the end. So\n * the document answers \"what does this set look like, recording by recording,\n * and what do they come to together\" in the order someone reads it.\n *\n * Re-analysing is the slow part and cannot be skipped — the trace figure needs\n * the matrices, not the per-recording summary the group tables are built from.\n * The loop yields between recordings so the status line paints; without that\n * the page simply freezes for the whole run with no sign it is working.\n */"}};
 
 if (document.readyState === 'loading') {
   document.addEventListener('DOMContentLoaded', init);

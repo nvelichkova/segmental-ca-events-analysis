@@ -284,7 +284,13 @@ export function prominenceBursts(x, t, p = DEFAULT_PARAMS) {
   }
   const prom = prominenceForSensitivity(y, p.sensitivity, p.noiseEst);
   const { peaks } = findPeaks(y, { prominence: prom });
-  if (!peaks.length) return [];
+  if (!peaks.length) {
+    // Still carries the prepared trace, so a row with no peaks can be shown as
+    // the detector saw it rather than not at all.
+    const none = [];
+    none.prepared = y; none.promThreshold = prom;
+    return none;
+  }
   const nb = peakBoundaries(y, peaks);
   const nrm = normaliseTrace(x);
   /*

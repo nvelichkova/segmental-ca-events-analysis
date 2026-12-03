@@ -601,7 +601,7 @@ export function drawTransition(cv, { T, colours, title = null }) {
  */
 export function drawTracesWithEvents(cv, {
   t, M, Mright = null, segNames, events = [], types, colours, perSeg = null,
-  ranges = null, title = null, rowH = 30, laneH = 18, unit = '', marker = 'block',
+  ranges = null, title = null, rowH = 44, laneH = 18, unit = '', marker = 'block',
   perSegL = null, perSegR = null, peakR = 2.4, yMode = 'own', traceAlpha = 0.8,
   network = null, edgeW = 0, unitShort = '', spanMode = 'extent',
 }) {
@@ -867,7 +867,7 @@ export function drawTracesWithEvents(cv, {
      * A READABLE Y AXIS: ticks with numbers, not just a stated span.
      *
      * Two per row — the bottom of the row and a round value above it — which
-     * is as many as 30 px of row height can carry legibly, and enough to read
+     * is as many as a 44 px row carries legibly, and enough to read
      * a peak off by eye. On a shared scale every row gets the same pair, so
      * the rows can be compared directly; on its own range each row is
      * labelled with its own, because nothing else would be true of it.
@@ -2671,4 +2671,320 @@ export function drawTables(cv, { tables, title = null }) {
     ctx.textAlign = 'left'; ctx.textBaseline = 'top';
     ctx.fillText('no tables on this sheet', padX, y);
   }
+}
+
+/**
+ * One trace close up, marked with what the peak metrics measured on it.
+ *
+ * The solid line is the trace the metrics were taken from — smoothed, and
+ * drift-removed when that is on — not the ΔF/F₀ trace the Events figure
+ * draws, which is shown faint behind it. The 30% onset and offset are
+ * crossings of the SOLID line; against the faint one they would look wrong
+ * wherever smoothing has moved the signal, and that is the confusion this
+ * figure exists to clear up.
+ *
+ * For each peak: the baseline it was measured from (dashed), the 30% level
+ * the onset and offset are crossings of (dotted), the rise and decay as shaded
+ * areas, the amplitude as a bar, and the onset and offset as dots — hollow
+ * where none was found. A truncated peak has a faint decay and a dashed end,
+ * because the next event arrived before it came back down and its offset is
+ * where the search stopped, not a measured one. Colour is the class of the
+ * component the peak belongs to.
+ *
+ * Wider than `detailSpan` seconds only the selected peak is fully annotated;
+ * the rest keep their class-coloured ring. Every annotation on every peak at
+ * a whole-recording span is a solid block of marks, not a figure.
+ *
+ * traces: [{ label, col, raw, y, peaks: [{ m, cls, col }] }]
+ * win:    [t0, t1], or null for the whole recording
+ * sel:    { ti, k } — trace index and peak index of the selected peak
+ */
+export function drawPeakInspector(cv, {
+  t, traces, win = null, sel = null, unit = '', title = null,
+  threshold = 0.30, detailSpan = 120, mainH = 300, ovH = 44,
+  rawLabel = 'ΔF/F₀ before smoothing',
+}) {
+  const sans = cssVar('--sans') || 'sans-serif';
+  const mono = cssVar('--mono') || 'monospace';
+  const ink = cssVar('--text-primary'), ink2 = cssVar('--text-secondary');
+  const muted = cssVar('--text-muted'), grid = cssVar('--grid'), border = cssVar('--border');
+  const surf = cssVar('--surface-1') || '#ffffff';
+  const accent = cssVar('--series-1') || '#2a6fdb';
+
+  const padL = 64, padR = 16, padT = title ? 50 : 30;
+  const yTop = padT, yBot = padT + mainH;
+  const ovTop = yBot + 30, ovBot = ovTop + ovH;
+  const H = ovBot + 40;
+  const { ctx, w } = setupCanvas(cv, H);
+  const plotW = w - padL - padR;
+  const n = t.length;
+  const lo0 = t[0], hi0 = t[n - 1];
+  const t0 = win ? win[0] : lo0, t1 = win ? win[1] : hi0;
+  const X = (s) => padL + ((s - t0) / Math.max(t1 - t0, 1e-9)) * plotW;
+  const idxAt = (s) => {
+    let a = 0, b = n - 1;
+    while (a < b) { const m = (a + b) >> 1; if (t[m] < s) a = m + 1; else b = m; }
+    return a;
+  };
+  const i0 = Math.max(0, idxAt(t0) - 1), i1 = Math.min(n - 1, idxAt(t1) + 1);
+  const detail = (t1 - t0) <= detailSpan;
+
+  // ---- y range over what is in view, both lines and every visible baseline
+  let lo = Infinity, hi = -Infinity;
+  for (const tr of traces) {
+    for (const arr of [tr.raw, tr.y]) {
+      if (!arr) continue;
+      for (let j = i0; j <= i1; j++) {
+        const v = arr[j];
+        if (v < lo) lo = v; if (v > hi) hi = v;
+      }
+    }
+    for (const p of tr.peaks) {
+      if (p.m.offT < t0 || p.m.onT > t1) continue;
+      if (p.m.baseline < lo) lo = p.m.baseline;
+    }
+  }
+  if (!(hi > lo)) { lo = (Number.isFinite(lo) ? lo : 0) - 1; hi = lo + 2; }
+  const padY = (hi - lo) * 0.08;
+  lo -= padY; hi += padY;
+  const Y = (v) => yBot - ((v - lo) / (hi - lo)) * mainH;
+  const Yc = (v) => Math.max(yTop, Math.min(yBot, Y(v)));
+  const Xc = (s) => Math.max(padL, Math.min(padL + plotW, X(s)));
+
+  // ---- title and key
+  ctx.textBaseline = 'alphabetic';
+  if (title) {
+    ctx.fillStyle = ink; ctx.font = `600 12px ${sans}`; ctx.textAlign = 'left';
+    ctx.fillText(title, padL, 16);
+  }
+  {
+    const ky = title ? 34 : 14;
+    let kx = padL;
+    ctx.font = `10px ${sans}`; ctx.textBaseline = 'middle'; ctx.textAlign = 'left';
+    const item = (draw, label) => {
+      draw(kx, ky);
+      ctx.fillStyle = ink2;
+      ctx.fillText(label, kx + 24, ky);
+      kx += 24 + ctx.measureText(label).width + 16;
+    };
+    const seg = (dash, alpha, lw) => (x, y) => {
+      ctx.save(); ctx.strokeStyle = ink2; ctx.globalAlpha = alpha; ctx.lineWidth = lw;
+      ctx.setLineDash(dash);
+      ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(x + 18, y); ctx.stroke(); ctx.restore();
+    };
+    item(seg([], 1, 1.6), 'measured trace');
+    item(seg([], 0.35, 1), rawLabel);
+    item(seg([5, 4], 0.9, 1), 'baseline');
+    item(seg([2, 3], 0.9, 1), `${Math.round(threshold * 100)}% level`);
+    item((x, y) => {
+      ctx.save(); ctx.fillStyle = ink2; ctx.globalAlpha = 0.42;
+      ctx.fillRect(x, y - 5, 9, 10); ctx.globalAlpha = 0.12; ctx.fillRect(x + 9, y - 5, 9, 10);
+      ctx.restore();
+    }, 'rise · decay');
+    item((x, y) => {
+      ctx.save(); ctx.strokeStyle = ink2; ctx.lineWidth = 1.5;
+      ctx.beginPath(); ctx.moveTo(x + 9, y + 6); ctx.lineTo(x + 9, y - 6); ctx.stroke();
+      ctx.restore();
+    }, 'amplitude');
+    item((x, y) => {
+      ctx.save(); ctx.fillStyle = ink2;
+      ctx.beginPath(); ctx.arc(x + 5, y, 3, 0, Math.PI * 2); ctx.fill();
+      ctx.strokeStyle = ink2; ctx.lineWidth = 1.2;
+      ctx.beginPath(); ctx.arc(x + 14, y, 3, 0, Math.PI * 2); ctx.stroke();
+      ctx.restore();
+    }, 'onset/offset · not found');
+    if (!detail) {
+      ctx.fillStyle = muted;
+      ctx.fillText(`zoom below ${detailSpan} s to mark every peak`, kx, ky);
+    }
+  }
+
+  // ---- grid and axes
+  const xt = niceTicks(t0, t1, 9);
+  const yt = niceTicks(lo, hi, 6);
+  const yStep = yt.length > 1 ? yt[1] - yt[0] : (hi - lo);
+  ctx.strokeStyle = grid; ctx.lineWidth = 1; ctx.beginPath();
+  for (const v of xt) { const x = Math.round(X(v)) + 0.5; ctx.moveTo(x, yTop); ctx.lineTo(x, yBot); }
+  for (const v of yt) { const y = Math.round(Y(v)) + 0.5; ctx.moveTo(padL, y); ctx.lineTo(padL + plotW, y); }
+  ctx.stroke();
+  ctx.fillStyle = muted; ctx.font = `10px ${mono}`;
+  ctx.textAlign = 'right'; ctx.textBaseline = 'middle';
+  for (const v of yt) ctx.fillText(fmtTick(v, yStep), padL - 6, Y(v));
+  const xStep = xt.length > 1 ? xt[1] - xt[0] : (t1 - t0);
+  ctx.textAlign = 'center'; ctx.textBaseline = 'top';
+  for (const v of xt) ctx.fillText(fmtTick(v, xStep), X(v), yBot + 5);
+
+  const step = Math.max(1, Math.floor((i1 - i0) / (plotW * 2)));
+  const line = (arr, col, alpha, lw) => {
+    if (!arr) return;
+    ctx.save();
+    ctx.globalAlpha = alpha; ctx.strokeStyle = col; ctx.lineWidth = lw;
+    ctx.beginPath();
+    for (let j = i0; j <= i1; j += step) {
+      const px = Xc(t[j]), py = Yc(arr[j]);
+      if (j === i0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+    }
+    ctx.stroke();
+    ctx.restore();
+  };
+  // Shade between the measured trace and the baseline over [a, b] (indices).
+  const area = (y, a, b, base, col, alpha) => {
+    a = Math.max(a, i0); b = Math.min(b, i1);
+    if (b <= a) return;
+    ctx.save(); ctx.globalAlpha = alpha; ctx.fillStyle = col;
+    ctx.beginPath();
+    ctx.moveTo(Xc(t[a]), Yc(base));
+    for (let j = a; j <= b; j++) ctx.lineTo(Xc(t[j]), Yc(y[j]));
+    ctx.lineTo(Xc(t[b]), Yc(base));
+    ctx.closePath(); ctx.fill(); ctx.restore();
+  };
+  const hline = (v, ta, tb, col, dash) => {
+    if (tb < t0 || ta > t1) return;
+    ctx.save(); ctx.strokeStyle = col; ctx.lineWidth = 1; ctx.globalAlpha = 0.9;
+    ctx.setLineDash(dash);
+    const y = Math.round(Yc(v)) + 0.5;
+    ctx.beginPath(); ctx.moveTo(Xc(ta), y); ctx.lineTo(Xc(tb), y); ctx.stroke();
+    ctx.restore();
+  };
+  const visible = (m) => m.offT >= t0 && m.onT <= t1;
+  const isSel = (ti, k) => sel && sel.ti === ti && sel.k === k;
+
+  // ---- the selected peak's extent, behind everything
+  if (sel && traces[sel.ti] && traces[sel.ti].peaks[sel.k]) {
+    const m = traces[sel.ti].peaks[sel.k].m;
+    if (visible(m)) {
+      ctx.save(); ctx.fillStyle = accent; ctx.globalAlpha = 0.07;
+      ctx.fillRect(Xc(m.onT), yTop, Math.max(2, Xc(m.offT) - Xc(m.onT)), mainH);
+      ctx.restore();
+    }
+  }
+
+  // ---- traces before smoothing, faint
+  for (const tr of traces) line(tr.raw, tr.col, 0.3, 1);
+
+  // ---- rise and decay areas
+  traces.forEach((tr, ti) => {
+    if (!tr.y) return;
+    tr.peaks.forEach((p, k) => {
+      const m = p.m;
+      if (!visible(m) || !(detail || isSel(ti, k))) return;
+      area(tr.y, m.onIndex, m.peakIndex, m.baseline, p.col, 0.42);
+      area(tr.y, m.peakIndex, m.offIndex, m.baseline, p.col, m.truncated ? 0.05 : 0.14);
+    });
+  });
+
+  // ---- the measured traces
+  for (const tr of traces) line(tr.y, tr.col, 1, 1.6);
+
+  // ---- per-peak marks
+  const hits = [];
+  traces.forEach((tr, ti) => {
+    if (!tr.y) return;
+    tr.peaks.forEach((p, k) => {
+      const m = p.m;
+      if (m.peakT < t0 || m.peakT > t1) {
+        if (!visible(m)) return;
+      }
+      const full = detail || isSel(ti, k);
+      const px = X(m.peakT), py = Yc(m.value);
+      if (full && visible(m)) {
+        hline(m.baseline, m.onT, m.offT, ink2, [5, 4]);
+        hline(m.baseline + threshold * m.amplitude, m.onT, m.offT, ink2, [2, 3]);
+        if (m.peakT >= t0 && m.peakT <= t1) {
+          // Amplitude: from the baseline up to the maximum.
+          ctx.save(); ctx.strokeStyle = p.col; ctx.lineWidth = 1.5;
+          const yb = Yc(m.baseline);
+          ctx.beginPath(); ctx.moveTo(Math.round(px) + 0.5, yb); ctx.lineTo(Math.round(px) + 0.5, py);
+          ctx.moveTo(px - 3, yb); ctx.lineTo(px + 3, yb);
+          ctx.stroke(); ctx.restore();
+        }
+        const dot = (ts, v, found) => {
+          if (ts < t0 || ts > t1) return;
+          ctx.beginPath(); ctx.arc(X(ts), Yc(v), 3.2, 0, Math.PI * 2);
+          if (found) {
+            ctx.fillStyle = p.col; ctx.fill();
+            ctx.strokeStyle = surf; ctx.lineWidth = 1; ctx.stroke();
+          } else {
+            ctx.fillStyle = surf; ctx.fill();
+            ctx.strokeStyle = p.col; ctx.lineWidth = 1.4; ctx.stroke();
+          }
+        };
+        dot(m.onT, tr.y[m.onIndex], m.riseTime !== null);
+        dot(m.offT, tr.y[m.offIndex], !m.truncated);
+        if (m.truncated && m.offT >= t0 && m.offT <= t1) {
+          ctx.save(); ctx.strokeStyle = p.col; ctx.globalAlpha = 0.8; ctx.setLineDash([3, 3]);
+          const xo = Math.round(X(m.offT)) + 0.5;
+          ctx.beginPath(); ctx.moveTo(xo, Yc(tr.y[m.offIndex]) - 14); ctx.lineTo(xo, Yc(m.baseline));
+          ctx.stroke(); ctx.restore();
+          ctx.fillStyle = p.col; ctx.font = `9px ${sans}`;
+          ctx.textAlign = 'center'; ctx.textBaseline = 'bottom';
+          ctx.fillText('truncated', xo, Yc(tr.y[m.offIndex]) - 15);
+        }
+      }
+      if (m.peakT >= t0 && m.peakT <= t1) {
+        const sl = isSel(ti, k);
+        ctx.beginPath(); ctx.arc(px, py, sl ? 6 : 4, 0, Math.PI * 2);
+        ctx.fillStyle = surf; ctx.fill();
+        ctx.strokeStyle = p.col; ctx.lineWidth = sl ? 2.6 : 1.5; ctx.stroke();
+        hits.push({ x: px, y: py, ti, k });
+      }
+    });
+  });
+
+  ctx.strokeStyle = border; ctx.lineWidth = 1;
+  ctx.strokeRect(padL + 0.5, yTop + 0.5, plotW - 1, mainH - 1);
+  if (unit) {
+    ctx.save();
+    ctx.fillStyle = ink2; ctx.font = `11px ${sans}`;
+    ctx.translate(14, yTop + mainH / 2); ctx.rotate(-Math.PI / 2);
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.fillText(unit, 0, 0);
+    ctx.restore();
+  }
+
+  // ---- overview: the whole recording, with the window marked
+  const OX = (s) => padL + ((s - lo0) / Math.max(hi0 - lo0, 1e-9)) * plotW;
+  let olo = Infinity, ohi = -Infinity;
+  for (const tr of traces) {
+    if (!tr.y) continue;
+    for (const v of tr.y) { if (v < olo) olo = v; if (v > ohi) ohi = v; }
+  }
+  if (!(ohi > olo)) { olo = 0; ohi = 1; }
+  const OY = (v) => ovBot - 3 - ((v - olo) / (ohi - olo)) * (ovH - 8);
+  ctx.fillStyle = muted; ctx.font = `10px ${sans}`;
+  ctx.textAlign = 'right'; ctx.textBaseline = 'middle';
+  ctx.fillText('whole', padL - 6, ovTop + ovH / 2 - 6);
+  ctx.fillText('recording', padL - 6, ovTop + ovH / 2 + 6);
+  const ostep = Math.max(1, Math.floor(n / (plotW * 2)));
+  for (const tr of traces) {
+    if (!tr.y) continue;
+    ctx.save(); ctx.strokeStyle = tr.col; ctx.lineWidth = 1; ctx.globalAlpha = 0.8;
+    ctx.beginPath();
+    for (let j = 0; j < n; j += ostep) {
+      if (j === 0) ctx.moveTo(OX(t[j]), OY(tr.y[j])); else ctx.lineTo(OX(t[j]), OY(tr.y[j]));
+    }
+    ctx.stroke(); ctx.restore();
+    for (const p of tr.peaks) {
+      ctx.fillStyle = p.col;
+      ctx.fillRect(Math.round(OX(p.m.peakT)), ovBot - 3, 1.5, 3);
+    }
+  }
+  if (win) {
+    const a = OX(t0), b = Math.max(OX(t1), a + 2);
+    ctx.save(); ctx.fillStyle = accent; ctx.globalAlpha = 0.14;
+    ctx.fillRect(a, ovTop, b - a, ovH);
+    ctx.globalAlpha = 1; ctx.strokeStyle = accent; ctx.lineWidth = 1.2;
+    ctx.strokeRect(a + 0.5, ovTop + 0.5, b - a - 1, ovH - 1);
+    ctx.restore();
+  }
+  ctx.strokeStyle = border; ctx.lineWidth = 1;
+  ctx.strokeRect(padL + 0.5, ovTop + 0.5, plotW - 1, ovH - 1);
+  const ot = niceTicks(lo0, hi0, 9);
+  ctx.fillStyle = muted; ctx.font = `10px ${mono}`;
+  ctx.textAlign = 'center'; ctx.textBaseline = 'top';
+  for (const v of ot) ctx.fillText(fmt(v), OX(v), ovBot + 4);
+  ctx.fillStyle = ink2; ctx.font = `11px ${sans}`;
+  ctx.fillText('time (s)', padL + plotW / 2, ovBot + 20);
+
+  return { padL, plotW, t0, t1, yTop, yBot, ovTop, ovBot, lo0, hi0, hits };
 }
