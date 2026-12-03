@@ -3890,14 +3890,36 @@ function pmDrawTables() {
   } catch (e) { console.error('tables failed to render', e); }
 }
 
+/**
+ * A peak's value for one metric if it COUNTS in that metric's statistics,
+ * else null. The one rule every table, plot, test and the inspector's
+ * "counted" mark use, so the mark cannot say a peak counts where the
+ * numbers leave it out: a truncated peak has no honest duration, decay or
+ * fall rate, and a missing value (no onset found, no neighbouring peak) is
+ * missing rather than zero.
+ */
+function pmCounts(p, met) {
+  if (met.needsWhole && p.m.truncated) return null;
+  const v = met.from(p);
+  return Number.isFinite(v) ? v : null;
+}
+
+/** Why a peak does not count in a metric, for the inspector's readout. */
+function pmWhyNot(p, met) {
+  if (met.needsWhole && p.m.truncated) return 'truncated';
+  if (met.key === 'prevInterval') return 'first peak in trace';
+  if (met.key === 'nextInterval') return 'last peak in trace';
+  if (p.m.riseTime === null && /^rise/.test(met.key)) return 'no onset found';
+  return 'not measured';
+}
+
 /** Values for one metric in one group, with truncated peaks handled. */
 function pmValues(peaks, g, met) {
   const out = [];
   for (const p of peaks) {
     if (!pmMatch(p, g)) continue;
-    if (met.needsWhole && p.m.truncated) continue;
-    const v = met.from(p);
-    if (Number.isFinite(v)) out.push(v);
+    const v = pmCounts(p, met);
+    if (v !== null) out.push(v);
   }
   return out;
 }
@@ -3907,9 +3929,8 @@ function pmPerRecording(peaks, g, met) {
   const by = new Map();
   for (const p of peaks) {
     if (!pmMatch(p, g)) continue;
-    if (met.needsWhole && p.m.truncated) continue;
-    const v = met.from(p);
-    if (!Number.isFinite(v)) continue;
+    const v = pmCounts(p, met);
+    if (v === null) continue;
     if (!by.has(p.rec)) by.set(p.rec, []);
     by.get(p.rec).push(v);
   }
@@ -3964,9 +3985,8 @@ function pmSegmentPanel(peaks, met, segs, recNames, units) {
     for (const p of peaks) {
       if (p.rec !== rec || p.seg !== sg) continue;
       if (side !== 'both' && p.side !== side) continue;
-      if (met.needsWhole && p.m.truncated) continue;
-      const v = met.from(p);
-      if (Number.isFinite(v)) vals.push(v);
+      const v = pmCounts(p, met);
+      if (v !== null) vals.push(v);
     }
     return vals.length ? pmMedian(vals) : NaN;
   }));
@@ -4234,6 +4254,7 @@ const pmi = {
   side: 'L',        // 'L' | 'R' | 'both'
   sel: null,        // { ti, k }: trace index and peak index
   win: null,        // [t0, t1] or null for the whole recording
+  showVals: true,   // the selected peak's values drawn on the plot
   cache: new Map(), forResult: null,
 };
 const PMI_STEP_SPAN = 30;   // seconds shown when stepping from the whole view
@@ -4341,6 +4362,9 @@ left and right on one scale.">side <select id="pmi-side"${hasR ? '' : ' disabled
       <button class="icon-btn" id="pmi-zin" title="Zoom in (+)">+</button>
       <button class="icon-btn" id="pmi-zout" title="Zoom out (&minus;)">&minus;</button>
       <button class="icon-btn" id="pmi-all" title="Whole recording">whole</button>
+      <label title="Draw the selected peak's values beside it on the plot, so
+they are in the PNG and PDF too. Untick for a figure without them."><input
+        type="checkbox" id="pmi-vals"${pmi.showVals ? ' checked' : ''}> values on plot</label>
       <span style="flex:1"></span>
       <button class="icon-btn" id="pmi-png">PNG</button>
       <button class="icon-btn" id="pmi-pdf">PDF</button>
@@ -4407,6 +4431,8 @@ function pmiReadout(D) {
       <div style="font-size:10.5px;color:var(--text-muted)">${label}</div>
       <div style="font:12.5px var(--mono)">${value}</div></div>`;
   const sw = COMPOSITION_COLOUR[pk.cls] ? swatch(pk.cls) : '';
+  const counts = PM_METRICS.filter((met) => pmCounts(pk, met) !== null);
+  const missing = PM_METRICS.filter((met) => pmCounts(pk, met) === null);
   host.innerHTML = `<div style="display:flex;flex-wrap:wrap;gap:6px">
     ${cell('time (s)', f(m.peakT, 2))}
     ${cell('side', tr.label)}
@@ -4416,7 +4442,45 @@ function pmiReadout(D) {
     ${cell('truncated', m.truncated ? 'yes' : 'no', m.truncated
     ? 'The next event arrived before this one came back down, so its duration, decay and fall rate are not measured.'
     : '')}
+  </div>
+  <div style="margin-top:8px;font-size:12px;line-height:1.6">
+    <b>Counted in:</b> ${counts.length ? counts.map((met) => pmLabel(met)).join(' · ') : 'none'}<br>
+    <b>Not counted in:</b> ${missing.length
+    ? missing.map((met) => `${pmLabel(met)} <span style="color:var(--text-muted)">(${pmWhyNot(pk, met)})</span>`).join(' · ')
+    : '<span style="color:var(--text-muted)">nothing — every metric uses this peak</span>'}
   </div>${silentNote.length ? `<div class="hint">${silentNote.join('; ')}.</div>` : ''}`;
+}
+
+/*
+ * 'full' when the peak counts in every measurement, 'partial' when some leave
+ * it out. The intervals are not part of this: a first or last peak has no
+ * neighbour on one side, which says nothing about how well it was measured.
+ */
+const PMI_MEASURES = PM_METRICS.filter((met) => !/Interval$/.test(met.key));
+function pmiCounted(pk) {
+  return PMI_MEASURES.every((met) => pmCounts(pk, met) !== null) ? 'full' : 'partial';
+}
+
+/** The selected peak's values, for the box drawn beside it. */
+function pmiSelInfo(D) {
+  if (!pmi.sel) return null;
+  const tr = D.traces[pmi.sel.ti];
+  const pk = tr && tr.peaks[pmi.sel.k];
+  if (!pk) return null;
+  const f = (v) => {
+    if (!Number.isFinite(v)) return '—';
+    const a = Math.abs(v);
+    return a >= 100 ? v.toFixed(1) : a >= 10 ? v.toFixed(2) : v.toFixed(3);
+  };
+  const rows = PM_METRICS.map((met) => {
+    const v = pmCounts(pk, met);
+    const label = met.unit === '' ? `${met.label} (${pmSignalUnit()})` : met.label;
+    return { label, value: f(v), counted: v !== null, why: v === null ? pmWhyNot(pk, met) : '' };
+  });
+  return {
+    head: `${pk.cls} · ${tr.label} · ${f(pk.m.peakT)} s${pk.m.truncated ? ' · truncated' : ''}`,
+    rows,
+  };
 }
 
 function pmiDraw() {
@@ -4430,6 +4494,7 @@ function pmiDraw() {
     col: cssVar(tr.colVar) || (tr.side === 'L' ? '#cc3311' : '#0077bb'),
     peaks: tr.peaks.map((pk) => ({
       ...pk, col: (COMPOSITION_COLOUR[pk.cls] && cssVar(COMPOSITION_COLOUR[pk.cls])) || muted,
+      counted: pmiCounted(pk),
     })),
   }));
   const lo0 = D.t[0], hi0 = D.t[D.t.length - 1];
@@ -4441,6 +4506,7 @@ function pmiDraw() {
   const sideText = pmi.side === 'both' ? 'both sides' : `${pmi.side === 'L' ? 'left' : 'right'} side`;
   const geo = drawPeakInspector(cv, {
     t: D.t, traces, win, sel: pmi.sel,
+    selInfo: pmi.showVals ? pmiSelInfo(D) : null,
     unit: pmSignalUnit(),
     rawLabel: a && a.dff ? 'ΔF/F₀ before smoothing' : 'trace before smoothing',
     title: `${D.recName} — ${String(pmi.seg).toUpperCase()}, ${sideText} · `
@@ -4506,6 +4572,7 @@ function pmiWire() {
   $('pmi-zin').addEventListener('click', () => PMIW.zoom(0.5));
   $('pmi-zout').addEventListener('click', () => PMIW.zoom(2));
   $('pmi-all').addEventListener('click', () => PMIW.whole());
+  $('pmi-vals').addEventListener('change', (e) => { pmi.showVals = e.target.checked; pmiDraw(); });
   $('cv-pmi').addEventListener('keydown', (e) => {
     const act = { ArrowLeft: () => pmiStep(-1), ArrowRight: () => pmiStep(1),
       '+': () => PMIW.zoom(0.5), '=': () => PMIW.zoom(0.5), '-': () => PMIW.zoom(2) }[e.key];

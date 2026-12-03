@@ -2703,6 +2703,9 @@ export function drawPeakInspector(cv, {
   t, traces, win = null, sel = null, unit = '', title = null,
   threshold = 0.30, detailSpan = 120, mainH = 300, ovH = 44,
   rawLabel = 'ΔF/F₀ before smoothing',
+  // { head, rows: [{ label, value, counted, why }] } — the selected peak's
+  // values, drawn beside it so they travel with the figure into an export.
+  selInfo = null,
 }) {
   const sans = cssVar('--sans') || 'sans-serif';
   const mono = cssVar('--mono') || 'monospace';
@@ -2711,11 +2714,36 @@ export function drawPeakInspector(cv, {
   const surf = cssVar('--surface-1') || '#ffffff';
   const accent = cssVar('--series-1') || '#2a6fdb';
 
-  const padL = 64, padR = 16, padT = title ? 50 : 30;
+  // The key runs to about 1,150 px; narrower than that it takes two lines,
+  // and the plot moves down to make room rather than having the key run off.
+  const keyRows = (cv.clientWidth || 800) < 1180 ? 2 : 1;
+  const padL = 64, padR = 16, padT = (title ? 50 : 30) + (keyRows - 1) * 16;
+  /*
+   * Whether the peak counts in every measurement ('full', a filled dot) or
+   * only some ('partial', half filled) — truncated, or no onset found. Shape
+   * rather than colour, because colour on this figure already means class.
+   */
+  let ctx = null;
+  const countMark = (x, y, kind) => {
+    const r = 3.4;
+    ctx.save();
+    ctx.lineWidth = 1.2;
+    ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2);
+    if (kind === 'full') { ctx.fill(); ctx.stroke(); } else {
+      ctx.save(); ctx.fillStyle = surf; ctx.fill(); ctx.restore();
+      ctx.stroke();
+      // left half filled: counted in part
+      ctx.beginPath(); ctx.moveTo(x, y - r); ctx.arc(x, y, r, -Math.PI / 2, Math.PI / 2, true);
+      ctx.closePath(); ctx.fill();
+    }
+    ctx.restore();
+  };
   const yTop = padT, yBot = padT + mainH;
   const ovTop = yBot + 30, ovBot = ovTop + ovH;
   const H = ovBot + 40;
-  const { ctx, w } = setupCanvas(cv, H);
+  const setup = setupCanvas(cv, H);
+  ctx = setup.ctx;
+  const w = setup.w;
   const plotW = w - padL - padR;
   const n = t.length;
   const lo0 = t[0], hi0 = t[n - 1];
@@ -2758,10 +2786,13 @@ export function drawPeakInspector(cv, {
     ctx.fillText(title, padL, 16);
   }
   {
-    const ky = title ? 34 : 14;
+    let ky = title ? 34 : 14;
     let kx = padL;
     ctx.font = `10px ${sans}`; ctx.textBaseline = 'middle'; ctx.textAlign = 'left';
     const item = (draw, label) => {
+      if (keyRows > 1 && kx > padL && kx + 24 + ctx.measureText(label).width > w - padR) {
+        kx = padL; ky += 16;
+      }
       draw(kx, ky);
       ctx.fillStyle = ink2;
       ctx.fillText(label, kx + 24, ky);
@@ -2793,6 +2824,12 @@ export function drawPeakInspector(cv, {
       ctx.beginPath(); ctx.arc(x + 14, y, 3, 0, Math.PI * 2); ctx.stroke();
       ctx.restore();
     }, 'onset/offset · not found');
+    item((x, y) => {
+      ctx.save(); ctx.fillStyle = ink2; ctx.strokeStyle = ink2; ctx.lineWidth = 1.2;
+      countMark(x + 5, y, 'full');
+      countMark(x + 15, y, 'partial');
+      ctx.restore();
+    }, 'counted in all metrics · some');
     if (!detail) {
       ctx.fillStyle = muted;
       ctx.fillText(`zoom below ${detailSpan} s to mark every peak`, kx, ky);
@@ -2926,10 +2963,84 @@ export function drawPeakInspector(cv, {
         ctx.beginPath(); ctx.arc(px, py, sl ? 6 : 4, 0, Math.PI * 2);
         ctx.fillStyle = surf; ctx.fill();
         ctx.strokeStyle = p.col; ctx.lineWidth = sl ? 2.6 : 1.5; ctx.stroke();
+        if (p.counted) {
+          ctx.fillStyle = ink2; ctx.strokeStyle = ink2;
+          countMark(px, Math.max(yTop + 5, py - (sl ? 6 : 4) - 7), p.counted);
+        }
         hits.push({ x: px, y: py, ti, k });
       }
     });
   });
+
+  // ---- the selected peak's values, in a box beside it
+  if (selInfo && sel && traces[sel.ti] && traces[sel.ti].peaks[sel.k]) {
+    const pk = traces[sel.ti].peaks[sel.k];
+    const m = pk.m;
+    if (m.peakT >= t0 && m.peakT <= t1) {
+      const px = X(m.peakT), py = Yc(m.value);
+      const rowH = 13, pad = 7, gapC = 14;
+      ctx.font = `600 10.5px ${sans}`;
+      const headW = ctx.measureText(selInfo.head).width;
+      ctx.font = `10px ${sans}`;
+      const labW = Math.max(...selInfo.rows.map((r) => ctx.measureText(r.label).width));
+      ctx.font = `10px ${mono}`;
+      const valW = Math.max(...selInfo.rows.map((r) =>
+        ctx.measureText(r.counted ? r.value : `— ${r.why}`).width));
+      const bw = Math.max(headW, labW + gapC + valW) + pad * 2;
+      const bh = pad * 2 + 15 + selInfo.rows.length * rowH;
+      /*
+       * Wherever it hides least: beside the peak on either side, or in a top
+       * corner. Scored by how much of the drawn traces would fall under the
+       * box, with the selected peak itself ruled out — covering the thing
+       * the box describes would defeat it.
+       */
+      const by = yTop + 6;
+      const clampBx = (x) => Math.max(padL + 4, Math.min(x, padL + plotW - 4 - bw));
+      const cands = [px + 18, px - 18 - bw, padL + 4, padL + plotW - 4 - bw].map(clampBx);
+      const cover = (bx) => {
+        if (px + 8 > bx && px - 8 < bx + bw && py - 8 < by + bh) return Infinity;
+        let n = 0;
+        for (const tr of traces) {
+          if (!tr.y) continue;
+          for (let j = i0; j <= i1; j++) {
+            const x = X(t[j]);
+            if (x >= bx && x <= bx + bw && Yc(tr.y[j]) <= by + bh) n++;
+          }
+        }
+        // A short reach to the peak reads better than a long one, all else equal.
+        return n + Math.abs(bx + bw / 2 - px) / plotW;
+      };
+      let bx = cands[0], best = Infinity;
+      for (const c of cands) { const sc = cover(c); if (sc < best) { best = sc; bx = c; } }
+      ctx.save();
+      ctx.strokeStyle = pk.col; ctx.globalAlpha = 0.6; ctx.lineWidth = 1;
+      ctx.setLineDash([2, 2]);
+      ctx.beginPath();
+      ctx.moveTo(bx < px ? bx + bw : bx, Math.min(by + bh, py));
+      ctx.lineTo(px, py);
+      ctx.stroke();
+      ctx.restore();
+      ctx.save();
+      ctx.globalAlpha = 0.94; ctx.fillStyle = surf;
+      ctx.fillRect(bx, by, bw, bh);
+      ctx.globalAlpha = 1; ctx.strokeStyle = pk.col; ctx.lineWidth = 1.2;
+      ctx.strokeRect(bx + 0.5, by + 0.5, bw - 1, bh - 1);
+      ctx.restore();
+      ctx.fillStyle = pk.col; ctx.fillRect(bx, by, 3, bh);
+      ctx.textBaseline = 'middle';
+      ctx.fillStyle = ink; ctx.font = `600 10.5px ${sans}`; ctx.textAlign = 'left';
+      ctx.fillText(selInfo.head, bx + pad, by + pad + 6);
+      selInfo.rows.forEach((r, i) => {
+        const y = by + pad + 15 + i * rowH + rowH / 2;
+        ctx.font = `10px ${sans}`; ctx.textAlign = 'left';
+        ctx.fillStyle = r.counted ? ink2 : muted;
+        ctx.fillText(r.label, bx + pad, y);
+        ctx.font = `10px ${mono}`; ctx.textAlign = 'right';
+        ctx.fillStyle = r.counted ? ink : muted;
+        ctx.fillText(r.counted ? r.value : `— ${r.why}`, bx + bw - pad, y);
+      });
+    }
+  }
 
   ctx.strokeStyle = border; ctx.lineWidth = 1;
   ctx.strokeRect(padL + 0.5, yTop + 0.5, plotW - 1, mainH - 1);
