@@ -1,0 +1,17 @@
+# Recordings and anything derived from them never belong in this repository.
+# It is public, and a CSV of someone's imaging is not ours to publish.
+*.csv
+*.tsv
+*.xlsx
+*.xls
+data/
+recordings/
+
+# Exports the tool produces
+*.pdf
+*.png
+larval_events_*
+ca_events_*
+
+node_modules/
+.DS_Store

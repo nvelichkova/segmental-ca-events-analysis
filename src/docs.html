@@ -1,0 +1,115 @@
+<div class="docs-layout">
+  <nav class="docs-nav">
+    <div class="navhead">Method</div>
+    <a href="#d-events">What this page does</a>
+    <a href="#d-import" class="sub">Reading a recording</a>
+    <a href="#d-detect" class="sub">Finding peaks</a>
+    <a href="#d-measure" class="sub">Measuring a peak</a>
+    <a href="#d-network" class="sub">Linking into events</a>
+    <a href="#d-classify" class="sub">Classification</a>
+    <a href="#d-asym" class="sub">Bilateral asymmetry</a>
+    <a href="#d-stats" class="sub">Statistics</a>
+    <div class="navhead">Reference</div>
+    <a href="#d-methods">Methods section</a>
+    <a href="#d-parity">Parity with the Python</a>
+  </nav>
+
+  <div class="docs-body">
+    <h2 id="d-events">What this page does</h2>
+    <p>Every section below states what a step does and then shows the code
+      that does it, taken from the file this page was built from. Each block
+      is checked against the running function when the page loads: if the two
+      ever differ, the block says so instead of showing code that is not what
+      ran.</p>
+    <p>The pipeline is fixed, because this page analyses calcium imaging and
+      nothing else. Peaks are found by prominence and linked into events as
+      the connected components of a bilateral network — the pair that
+      reproduces the laboratory's Python, peak for peak and component for
+      component.</p>
+
+    <h2 id="d-import">Reading a recording</h2>
+    <p>One column per ROI, named <code>Mean(&lt;segment&gt;&lt;side&gt;)</code>
+      — <code>Mean(a3l)</code> is segment A3, left. Columns in any order;
+      segments are sorted anterior to posterior on import. Time comes from the
+      frame rate, not from a column.</p>
+    <div class="code-doc" data-sym="parseCSV"></div>
+    <p>Fluorescence is converted to ΔF/F₀ against a rolling baseline, with F₀
+      the 10th percentile of the window. A window longer than the recording
+      makes that the whole trace, which is what keeps amplitudes comparable
+      between segments.</p>
+    <div class="code-doc" data-sym="rollingDFF"></div>
+
+    <h2 id="d-detect">Finding peaks</h2>
+    <p>Smoothing first, then drift removal, then detection. The Gaussian width
+      is a thousandth of the recording length, which is the laboratory's own
+      convention and means the entered value is not in frames.</p>
+    <div class="code-doc" data-sym="smoothingSamples"></div>
+    <div class="code-doc" data-sym="gaussianFilter1d"></div>
+    <div class="code-doc" data-sym="removeDrift"></div>
+    <div class="code-doc" data-sym="alsBaseline"></div>
+    <p>The prominence threshold is a multiple of each trace's own noise, so a
+      quiet thoracic trace is not held to the threshold of an active abdominal
+      one. Sensitivity 10 gives half a standard deviation; sensitivity 6 gives
+      0.30 of one.</p>
+    <div class="code-doc" data-sym="madSigma"></div>
+    <div class="code-doc" data-sym="prominenceForSensitivity"></div>
+    <div class="code-doc" data-sym="findPeaks"></div>
+    <div class="code-doc" data-sym="prominenceBursts"></div>
+
+    <h2 id="d-measure">Measuring a peak</h2>
+    <p>Amplitude, rise, decay, duration and the two rates, with the 30 per
+      cent crossings that bound them and the truncation flag for a peak whose
+      signal never came back down.</p>
+    <div class="code-doc" data-sym="peakBoundaries"></div>
+    <div class="code-doc" data-sym="peakMetrics"></div>
+
+    <h2 id="d-network">Linking into events</h2>
+    <p>A graph on peak time: adjacent segments of one side joined by
+      propagation edges, the two sides of one segment by symmetry edges. An
+      event is a connected component, so it spans both sides.</p>
+    <div class="code-doc" data-sym="buildActivityNetwork"></div>
+
+    <h2 id="d-classify">Classification</h2>
+    <p>Direction, extent and duration decide the class. A component confined
+      to one segment is counted separately rather than classified, since it
+      supports no claim about direction or extent.</p>
+    <div class="code-doc" data-sym="classifyComponents"></div>
+    <div class="code-doc" data-sym="countsByType"></div>
+    <div class="code-doc" data-sym="transitionMatrixPooled"></div>
+
+    <h2 id="d-asym">Bilateral asymmetry</h2>
+    <p>Four independent tests on an event that has already been found and
+      classified: a segment present on one side only, an onset difference, an
+      amplitude difference, and a difference in how far the two sides reached.
+      One event may meet several, so the figures normalise to criteria met
+      rather than to events.</p>
+    <div class="code-doc" data-sym="componentAsymmetry"></div>
+    <div class="code-doc" data-sym="asymSegFilter"></div>
+    <div class="code-doc" data-sym="asymmetryChance"></div>
+
+    <h2 id="d-stats">Statistics</h2>
+    <p>The recording is the unit of analysis: peaks within one preparation are
+      not independent, so the tests that are reported compare per-recording
+      medians. With eight paired recordings no exact two-sided p can fall
+      below 2/2⁸ = 0.008.</p>
+    <div class="code-doc" data-sym="pmWilcoxon"></div>
+    <div class="code-doc" data-sym="pmSpearman"></div>
+    <div class="code-doc" data-sym="pmMannWhitney"></div>
+    <div class="code-doc" data-sym="bleachFraction"></div>
+
+    <h2 id="d-methods">Methods section</h2>
+    <p>The last sheet of the Report PDF is a methods section written from
+      whatever settings are live, including the ones that depart from the
+      Python. This is the code that writes it.</p>
+    <div class="code-doc" data-sym="buildMethodsBlocks"></div>
+
+    <h2 id="d-parity">Parity with the Python</h2>
+    <p>Two conventions are worth stating because they are not what a reader
+      would guess. The Gaussian width is <code>(sigma / 1000) ×
+      n_frames</code>, so the same entered value smooths differently on
+      recordings of different length. The prominence threshold is
+      <code>std(trace) × sensitivity / 20</code>, so the sensitivity number is
+      not itself a threshold. Both follow the laboratory's existing pipeline
+      exactly.</p>
+  </div>
+</div>

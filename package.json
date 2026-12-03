@@ -1,0 +1,13 @@
+{
+  "name": "segmental-ca-events-analysis",
+  "version": "1.0.0",
+  "description": "Peak detection, event grouping, classification and bilateral asymmetry for segmental calcium-imaging recordings, in one self-contained HTML page.",
+  "type": "module",
+  "license": "MIT",
+  "scripts": {
+    "build": "node build.mjs",
+    "test": "node tools/selftest.mjs",
+    "check": "node build.mjs && node tools/selftest.mjs"
+  },
+  "files": ["index.html", "src", "tools", "build.mjs", "README.md", "LICENSE"]
+}

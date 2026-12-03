@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Segmental Ca events — analysis</title>
+<meta name="description" content="Peak detection, event grouping, classification and bilateral asymmetry for segmental calcium-imaging recordings, with the code for every step shown in the page.">
+<style>/*__CSS__*/</style>
+</head>
+<body>
+<div id="app">
+
+  <header>
+    <h1>Segmental calcium events</h1>
+    <span class="sub">peak detection &nbsp;·&nbsp; event grouping &nbsp;·&nbsp; classification &nbsp;·&nbsp; bilateral asymmetry</span>
+    <span class="spacer"></span>
+    <span id="status" class="sub"></span>
+    <button class="icon-btn" id="copy-link" title="Copy a link that restores these settings. The recording is not included.">link</button>
+    <button class="icon-btn" id="ev-params" title="Save the current settings as a JSON file.">save settings</button>
+    <button class="icon-btn" id="ev-params-in" title="Load settings from a JSON file.">load settings</button>
+    <input type="file" id="file-params" accept=".json" style="display:none">
+    <button class="icon-btn" id="theme" title="Switch between light and dark">◐ theme</button>
+  </header>
+
+  <main>
+    <div id="content">
+      <div class="tabbar">
+        <button data-tab="events" class="active">Events</button>
+        <button data-tab="peakmet">Peak metrics</button>
+        <button data-tab="docs">Documentation</button>
+      </div>
+
+      <div class="pane active" id="pane-events">
+        <div id="events-host"></div>
+      </div>
+      <div class="pane" id="pane-peakmet">
+        <div id="peakmet-host"></div>
+      </div>
+      <div class="pane" id="pane-docs">
+<!--__DOCS__-->
+      </div>
+    </div>
+  </main>
+</div>
+
+<div id="tooltip"></div>
+
+<script>
+/*__JS__*/
+</script>
+</body>
+</html>
